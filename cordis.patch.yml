@@ -1,0 +1,7 @@
+# dsh-smart-retry bundle patch: inserts the plugin row into the profile roster.
+# Installed through `dsh plugin --profile <profile> add <path>`, the CLI appends
+# this bundle to `dsh.profile.bundles` and the profile boot merges this insert.
+# Do not also mount `smart-retry` by hand in the profile's own cordis.patch.yml.
+- insert:
+    - id: smart-retry
+      name: 'dsh-smart-retry'

@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Build output that is NOT hand-written: lib/client.js is source and IS tracked.
+lib/*.tsbuildinfo
+
+# Package artifacts
+*.tgz
+
+# Logs and editor noise
+*.log
+.DS_Store
+
+# Lockfile holds machine-specific absolute paths for the linked DSH packages.
+package-lock.json

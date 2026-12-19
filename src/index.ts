@@ -1,0 +1,547 @@
+/**
+ * dsh-smart-retry — response-body-aware retry for DeepSeek Harness.
+ *
+ * The built-in `llm-retry` executor matches only on the provider-neutral
+ * `LlmFailure.code`. Relay gateways collapse distinct upstream causes onto the
+ * same HTTP status, so "no upstream channel" (transient) and "bad API key"
+ * (terminal) can both surface as AUTH or PI_AI_ERROR. This plugin reads the
+ * provider's raw response body — which the pi-ai adapter preserves verbatim in
+ * `LlmFailure.message` — and decides per upstream machine code instead.
+ *
+ * @module dsh-smart-retry
+ */
+
+import type { Context, Events } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import type { Volatile } from '@deepseek-ai/cosmokit'
+import type { RequestErrorAction } from '@deepseek-ai/dsh-agent'
+import type { LlmFailure } from '@deepseek-ai/dsh-llm'
+// Type-only: pulls the settings plugin's Context merge (ctx.settings).
+import type {} from '@deepseek-ai/dsh-settings'
+// The retry events the chat UI renders; declared here because this plugin
+// records its own retries in the same shape when the native executor is not the
+// one scheduling them.
+import type {} from './retry-events.ts'
+
+export const name = 'smart-retry'
+
+/** Only the agent registry is needed: recovery hooks are per-agent events. */
+export const inject = ['agents']
+
+/**
+ * Failure codes the built-in durable repairs own: `compaction-basic` shrinks the
+ * surface for the first, `compaction-image-offload` drops images for the second.
+ * Both return a retry from a repaired surface, so this plugin must stay out of
+ * their way even when a relay wrapped them in a transient-looking body.
+ */
+const STRUCTURAL_CODES: ReadonlySet<string> = new Set([
+  'CONTEXT_WINDOW_EXCEEDED',
+  'IMAGE_OFFLOAD_REQUIRED',
+])
+
+/** One classification rule evaluated against a failed attempt. */
+export interface RuleConfig {
+  /** Rule name, used in logs and diagnostics. */
+  label?: string
+  /**
+   * Upstream machine codes (the `code` field of the provider's JSON error
+   * body) that this rule matches. Case-insensitive.
+   */
+  upstreamCodes?: string[]
+  /**
+   * Substrings matched against the raw failure message, for gateways that
+   * report errors without a machine-readable `code`.
+   */
+  messagePatterns?: string[]
+  /**
+   * Provider-neutral failure codes this rule may act on. When omitted the rule
+   * applies to every code.
+   */
+  codes?: string[]
+  /**
+   * HTTP statuses this rule may act on. When omitted the rule applies to every
+   * status.
+   */
+  statuses?: number[]
+  /** Whether a match under this rule is retried. */
+  action: 'retry' | 'fail'
+  /** Override the global maximum retries for this rule. */
+  maxRetries?: number
+  /** Override the global initial backoff delay (ms) for this rule. */
+  initialDelayMs?: number
+  /** Override the global maximum backoff delay (ms) for this rule. */
+  maxDelayMs?: number
+}
+
+export interface Config {
+  /** Turn the plugin on. When false every failure passes through untouched. */
+  enabled?: boolean
+  /**
+   * Who owns retry decisions. `supplement` only answers for matched rules and
+   * leaves everything else to the native retry policy; `exclusive` takes over,
+   * so an unmatched failure ends the step instead of being retried elsewhere.
+   */
+  mode?: 'supplement' | 'exclusive'
+  /** Only handle failures from these provider routes. Empty means every provider. */
+  providers?: string[]
+  /** Record each retry as an `llm/retry` event so the chat UI can show it. */
+  emitRetryEvents?: boolean
+  /** Maximum eligible retries per step, counted by this plugin's own ledger. */
+  maxRetries?: number
+  /** First locally scheduled delay in milliseconds. */
+  initialDelayMs?: number
+  /** Ceiling for any locally scheduled delay in milliseconds. */
+  maxDelayMs?: number
+  /** Symmetric random multiplier range around one (0 disables jitter). */
+  jitterRatio?: number
+  /** Honor a provider-supplied `Retry-After` when it is below `maxDelayMs`. */
+  respectRetryAfter?: boolean
+  /**
+   * Ordered rules; the first match wins. An unmatched failure is delegated to
+   * the layers below, so the configured `retryPolicy` still applies.
+   */
+  rules?: RuleConfig[]
+}
+
+const ruleSchema: z<RuleConfig> = z.object({
+  label: z.string().description('规则名称，出现在日志里，方便排查是哪条规则生效'),
+  upstreamCodes: z.array(z.string()).description(
+    '上游返回体里的 code 字段（最关键）。例如 no_available_candidate、invalid_access_key。大小写不敏感',
+  ),
+  messagePatterns: z.array(z.string()).description(
+    '报错文本里的子串，用于返回体不含 code 的网关。例如 no active step plan subscription',
+  ),
+  codes: z.array(z.string()).description('DSH 内部错误码，如 AUTH、SERVER、PI_AI_ERROR。留空表示不限'),
+  statuses: z.array(z.number().step(1).min(100).max(599))
+    .description('HTTP 状态码，如 401、503。留空表示不限'),
+  action: z.union([z.const('retry'), z.const('fail')])
+    .required()
+    .description('retry = 退避后重试；fail = 结束本步，不再交给下层重试'),
+  maxRetries: z.number().step(1).min(0).max(1000).description('覆盖全局 maxRetries'),
+  initialDelayMs: z.number().min(1).max(3_600_000).description('覆盖全局 initialDelayMs'),
+  maxDelayMs: z.number().min(1).max(3_600_000).description('覆盖全局 maxDelayMs'),
+})
+
+export const Config = z.object({
+  enabled: z.boolean().default(true).description('插件总开关'),
+  mode: z.union([z.const('supplement'), z.const('exclusive')]).default('supplement')
+    .description(
+      'supplement = 未命中的失败仍交给原生重试；exclusive = 本插件接管重试预算与终止判定，未被规则命中的失败也不重试',
+    ),
+  providers: z.array(z.string()).default([]).description(
+    '只处理这些 provider，留空表示全部。例如 ["api"]',
+  ),
+  emitRetryEvents: z.boolean().default(true)
+    .description('把每次重试记为 llm/retry 事件，聊天界面会显示重试次数与倒计时'),
+  maxRetries: z.number().step(1).min(0).max(1000).default(8)
+    .description('每个 step 最多重试几次'),
+  initialDelayMs: z.number().min(1).max(3_600_000).default(2000)
+    .description('首次退避等待（毫秒），之后每次翻倍'),
+  maxDelayMs: z.number().min(1).max(3_600_000).default(60000)
+    .description('单次退避上限（毫秒）'),
+  jitterRatio: z.number().min(0).max(1).default(0.2)
+    .description('抖动比例，0.2 表示 ±20%，避免多请求同时重试'),
+  respectRetryAfter: z.boolean().default(true)
+    .description('尊重上游返回的 Retry-After，且不超过 maxDelayMs'),
+  rules: z.array(ruleSchema).default([]).description(
+    '判定规则，从上到下匹配，第一条命中即生效。留空则使用内置默认规则。终态规则请放前面',
+  ),
+})
+  // `.volatile()` is what makes this Config eligible for the generated settings
+  // page: SettingsForms.describe() keeps only a field subtree that is declared
+  // volatile (see dsh-settings volatileForm). Without it the entry is filtered
+  // out and the plugin silently never shows up under 设置 → 插件. Volatile also
+  // keeps edits live, so this pairs with apply() re-reading the config per
+  // decision instead of capturing it once.
+  .volatile()
+
+/**
+ * Default rules tuned for relay gateways that multiplex many upstreams.
+ * Terminal rules come first so a genuinely bad credential is never retried,
+ * even when the same HTTP status also carries transient upstream codes.
+ */
+export const DEFAULT_RULES: readonly RuleConfig[] = Object.freeze([
+  {
+    label: 'invalid-credential (terminal)',
+    upstreamCodes: [
+      'invalid_access_key',
+      'invalid_api_key',
+      'incorrect_api_key',
+      'invalid_token',
+      'authentication_error',
+    ],
+    action: 'fail',
+  },
+  {
+    label: 'quota-exhausted (terminal)',
+    upstreamCodes: ['insufficient_quota', 'insufficient_balance', 'quota_exhausted', 'billing_hard_limit_reached'],
+    action: 'fail',
+  },
+  {
+    label: 'no-plan-subscription (terminal)',
+    messagePatterns: ['no active step plan subscription'],
+    action: 'fail',
+  },
+  {
+    // Only a 4xx is a permission decision. A relay can wrap the same words in a
+    // transient 5xx, where another upstream may well serve the request.
+    label: 'no-model-access (terminal)',
+    messagePatterns: ['does not have access to model'],
+    statuses: [400, 401, 402, 403, 404, 422],
+    action: 'fail',
+  },
+  {
+    label: 'no-upstream-channel (transient)',
+    upstreamCodes: [
+      'no_available_candidate',
+      'no_available_channel',
+      'no_channel_available',
+      'model_not_available',
+      'channel_error',
+    ],
+    action: 'retry',
+  },
+  {
+    label: 'upstream-overloaded (transient)',
+    upstreamCodes: [
+      'upstream_error',
+      'upstream_timeout',
+      'upstream_sse_stream_failed',
+      'bad_gateway',
+      'service_unavailable',
+    ],
+    action: 'retry',
+  },
+] as RuleConfig[])
+
+/** Structured view of one provider error body. */
+export interface UpstreamFacts {
+  /** Machine code from the JSON body (`code` / `error.code` / `error.type`). */
+  upstreamCode?: string
+  /** HTTP status, from the failure or parsed out of its rendered message. */
+  status?: number
+  /** The text the rules match against. */
+  text: string
+}
+
+const BODY_CODE = /"code"\s*:\s*"([^"]{1,120})"/
+const NESTED_ERROR_CODE = /"error"\s*:\s*\{[^}]*?"(?:code|type)"\s*:\s*"([^"]{1,120})"/
+const LEADING_STATUS = /^[45]\d\d\b/
+const EMBEDDED_STATUS = /\b(?:API error|error)\s*\(\s*([45]\d\d)\s*\)/
+
+/**
+ * Extract the facts a rule needs from one failure.
+ * @param failure - provider-neutral facts the adapter reported.
+ * @returns the upstream machine code, status, and matchable text.
+ */
+export function readUpstreamFacts(failure: LlmFailure): UpstreamFacts {
+  const text = failure.message ?? ''
+  const upstreamCode = BODY_CODE.exec(text)?.[1] ?? NESTED_ERROR_CODE.exec(text)?.[1]
+  const parsed = Number.parseInt(
+    EMBEDDED_STATUS.exec(text)?.[1] ?? LEADING_STATUS.exec(text)?.[0] ?? '',
+    10,
+  )
+  const status = failure.status ?? (Number.isFinite(parsed) ? parsed : undefined)
+  return {
+    ...upstreamCode === undefined ? {} : { upstreamCode },
+    ...status === undefined ? {} : { status },
+    text,
+  }
+}
+
+/**
+ * Decide whether one rule matches a failure.
+ * @param rule - the rule to test.
+ * @param failure - the failed attempt.
+ * @param facts - parsed upstream facts.
+ * @returns true when the rule points at this failure.
+ */
+export function ruleMatches(rule: RuleConfig, failure: LlmFailure, facts: UpstreamFacts): boolean {
+  const code = facts.upstreamCode?.toLowerCase()
+  const upstreamCodes = rule.upstreamCodes ?? []
+  const patterns = rule.messagePatterns ?? []
+  // A rule with no fingerprint would match every failure; that is what the
+  // provider's own retryPolicy is for, so require at least one positive signal.
+  if (upstreamCodes.length === 0 && patterns.length === 0) return false
+  const byCode = code !== undefined && upstreamCodes.some(candidate => candidate.toLowerCase() === code)
+  const byPattern = patterns.length > 0 && patternMatches(rule, facts)
+  if (upstreamCodes.length > 0 && !byCode && !byPattern) return false
+  if (upstreamCodes.length === 0 && !byPattern) return false
+  return dimensionMatches(rule, failure, facts)
+}
+
+function patternMatches(rule: RuleConfig, facts: UpstreamFacts): boolean {
+  const lowered = facts.text.toLowerCase()
+  return (rule.messagePatterns ?? []).some(pattern => lowered.includes(pattern.toLowerCase()))
+}
+
+function dimensionMatches(rule: RuleConfig, failure: LlmFailure, facts: UpstreamFacts): boolean {
+  const codes = rule.codes ?? []
+  if (codes.length > 0 && !codes.includes(failure.code)) return false
+  const statuses = rule.statuses ?? []
+  if (statuses.length > 0 && (facts.status === undefined || !statuses.includes(facts.status))) return false
+  return true
+}
+
+function backoffDelay(
+  initialDelayMs: number,
+  maxDelayMs: number,
+  jitterRatio: number,
+  retry: number,
+  random: () => number,
+): number {
+  const exponential = Math.min(initialDelayMs * 2 ** Math.min(retry - 1, 16), maxDelayMs)
+  const jitter = 1 - jitterRatio + 2 * jitterRatio * random()
+  return Math.min(Math.max(1, Math.round(exponential * jitter)), maxDelayMs)
+}
+
+function cancellableDelay(delayMs: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, delayMs)
+    function onAbort(): void {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** Non-serializable hooks used to make decision timing deterministic in tests. */
+export interface SmartRetryInternals {
+  /** Random sample in the inclusive zero-to-one range used for jitter. */
+  random?: () => number
+}
+
+/**
+ * Install response-body-aware request recovery.
+ *
+ * The handler sits in front of the built-in retry executor: when a rule says
+ * `retry` it schedules the backoff itself, when a rule says `fail` it stops
+ * without consulting lower layers, and when nothing matches it delegates, so
+ * the configured `retryPolicy` still governs everything this plugin ignores.
+ *
+ * @param ctx - plugin context that owns the listeners and active waits.
+ * @param config - rule set and backoff policy.
+ * @param internals - non-serializable deterministic hooks for tests.
+ * @returns when the recovery listener and its cleanup are installed.
+ */
+export function apply(
+  ctx: Context,
+  config: Volatile<Config | undefined> | Config = {},
+  internals: SmartRetryInternals = {},
+): void {
+  // A volatile Config arrives as a live handle, so `get()` returns the current
+  // validated snapshot on every call. Re-reading it per decision is what makes
+  // a settings-page edit apply to the next failure without a restart; pinning
+  // the values once at activation would freeze them until the next boot.
+  // Plain objects (tests, a hand-built context) are read directly.
+  const snapshot = (): Config => {
+    const raw: unknown = typeof (config as { get?: unknown }).get === 'function'
+      ? (config as { get(): Config | undefined }).get()
+      : config
+    return (raw ?? {}) as Config
+  }
+  const live = () => {
+    const c = snapshot()
+    return {
+      enabled: c.enabled ?? true,
+      mode: c.mode ?? 'supplement',
+      providers: c.providers ?? [],
+      emitRetryEvents: c.emitRetryEvents ?? true,
+      maxRetries: c.maxRetries ?? 8,
+      initialDelayMs: c.initialDelayMs ?? 2000,
+      maxDelayMs: c.maxDelayMs ?? 60000,
+      jitterRatio: c.jitterRatio ?? 0.2,
+      respectRetryAfter: c.respectRetryAfter ?? true,
+      rules: (c.rules?.length ?? 0) > 0 ? c.rules as RuleConfig[] : DEFAULT_RULES,
+    }
+  }
+  const random = internals.random ?? Math.random
+
+  // Retry ledger per agent and step. Keyed by the Session id, which is the
+  // live identity the agent reports for itself.
+  const ledger = new Map<string, number>()
+  /** One stable `llm/retry` id per (session, turn, step) chain, as the format requires. */
+  const retryIds = new Map<string, string>()
+  const lifetime = new AbortController()
+  const active = new Set<Promise<RequestErrorAction>>()
+
+  function track(operation: Promise<RequestErrorAction>): Promise<RequestErrorAction> {
+    const tracked = operation.finally(() => active.delete(tracked))
+    active.add(tracked)
+    return tracked
+  }
+
+  function ledgerKey(sessionId: string, turn: number, step: number): string {
+    return `${sessionId}\u0000${turn}\u0000${step}`
+  }
+
+  function selectRule(failure: LlmFailure, rules: readonly RuleConfig[]): RuleConfig | undefined {
+    const facts = readUpstreamFacts(failure)
+    return rules.find(rule => ruleMatches(rule, failure, facts))
+  }
+
+  /**
+   * Finish the step with no recovery. A waterfall listener that returns without
+   * calling `next()` is decisive, so the native executor never runs for this
+   * failure — that is what makes "no retry" mean no retry at all.
+   */
+  function end(provider: string): RequestErrorAction {
+    ctx.logger.info('smart-retry: stop recovery for provider "%s"', provider)
+    return undefined
+  }
+
+  async function recover(
+    { agent, turn, step, provider, failure, signal }:
+    Parameters<Events['agent/request-error']>[0],
+    next: () => Promise<RequestErrorAction>,
+  ): Promise<RequestErrorAction> {
+    const settings = live()
+    if (!settings.enabled) return next()
+    if (settings.providers.length > 0 && !settings.providers.includes(provider)) return next()
+    if (signal.aborted || ctx.fiber.uid === null) return next()
+    if (STRUCTURAL_CODES.has(failure.code)) return next()
+
+    // In exclusive mode this plugin owns every decision: an unmatched failure
+    // ends the step instead of falling through to the native policy.
+    const exclusive = settings.mode === 'exclusive'
+    const rule = selectRule(failure, settings.rules)
+    if (rule === undefined) return exclusive ? end(provider) : next()
+    if (rule.action === 'fail') {
+      ctx.logger.info(
+        'smart-retry: rule "%s" is terminal for provider "%s" (code=%s): %s',
+        rule.label ?? 'rule',
+        provider,
+        failure.code,
+        failure.message.slice(0, 200),
+      )
+      return end(provider)
+    }
+
+    const key = ledgerKey(String(agent.session.id), turn, step)
+    const used = ledger.get(key) ?? 0
+    const limit = rule.maxRetries ?? settings.maxRetries
+    if (used >= limit) {
+      ctx.logger.warn(
+        'smart-retry: exhausted %d retries for provider "%s" under rule "%s"',
+        limit,
+        provider,
+        rule.label ?? 'rule',
+      )
+      return end(provider)
+    }
+
+    const retry = used + 1
+    ledger.set(key, retry)
+
+    const ceiling = rule.maxDelayMs ?? settings.maxDelayMs
+    let delayMs = backoffDelay(
+      rule.initialDelayMs ?? settings.initialDelayMs,
+      ceiling,
+      settings.jitterRatio,
+      retry,
+      random,
+    )
+    const retryAfter = failure.providerRetryAfterMs
+    if (settings.respectRetryAfter && retryAfter !== undefined && retryAfter > 0 && retryAfter <= ceiling) {
+      delayMs = retryAfter
+    }
+
+    ctx.logger.info(
+      'smart-retry: retry %d/%d in %dms for provider "%s" via rule "%s": %s',
+      retry,
+      limit,
+      delayMs,
+      provider,
+      rule.label ?? 'rule',
+      failure.message.slice(0, 200),
+    )
+
+    // Record the retry on the session so the chat UI shows the attempt, its
+    // number, and the wait — the same evidence the native executor emits.
+    //
+    // The id is stable for the whole policy chain: the session format requires
+    // `llm/retry` to keep one retryId per chain ("must keep one retryId per
+    // policy chain"), and the chat UI keys the retry node by it, so a fresh id
+    // per attempt would strand attempts 2..N and fail strict log validation.
+    const retryId = retryIds.get(key) ?? `smart-retry:${String(agent.session.id)}:${turn}:${step}`
+    retryIds.set(key, retryId)
+    if (settings.emitRetryEvents) {
+      try {
+        agent.session.append('llm/retry', {
+          retryId,
+          turn,
+          step,
+          provider,
+          mode: 'normal',
+          policyKey: 'smart-retry',
+          retry,
+          maxRetries: limit,
+          delayMs,
+          failure,
+        })
+      } catch (error) {
+        // Never let a display concern change the recovery decision.
+        ctx.logger.warn('smart-retry: could not record the retry event: %s', String(error))
+      }
+    }
+    if (!await cancellableDelay(delayMs, AbortSignal.any([signal, lifetime.signal]))) return
+    if (settings.emitRetryEvents) {
+      try {
+        agent.session.append('llm/retry-started', { retryId, turn, step, retry })
+      } catch (error) {
+        ctx.logger.warn('smart-retry: could not record the retry start: %s', String(error))
+      }
+    }
+    return { kind: 'retry' }
+  }
+
+  // Run before the native retry wrapper, including its always-mode fallback.
+  const disposeListener = ctx.on('agent/request-error', (payload, next) => track(recover(payload, next)), { prepend: true })
+
+  // Visible evidence that the plugin mounted and how many rules it will apply.
+  const startupRules = live().rules
+  ctx.logger.info(
+    'smart-retry: active with %d rule(s): %s',
+    startupRules.length,
+    startupRules.map(rule => `${rule.label ?? 'rule'}=${rule.action}`).join(', '),
+  )
+
+  // Drop the ledger for a step once it starts or its turn closes, so counters
+  // never leak between steps and the map cannot grow without bound.
+  const disposeSessionEvents = ctx.on('session/event', (_session, event) => {
+    if (event.type !== 'step/start' && event.type !== 'turn/end') return
+    if (event.type === 'turn/end') {
+      const prefix = `${String(_session.id)}\u0000`
+      for (const key of ledger.keys()) {
+        if (key.startsWith(prefix)) ledger.delete(key)
+      }
+      return
+    }
+    ledger.delete(ledgerKey(String(_session.id), event.data.turn, event.data.step))
+  })
+
+  // The page is shipped by this plugin, so suppress the schema-generated one for
+  // the same entry; the page itself reads and writes through the Host-owned
+  // config form, which owns validation, revision fencing, and recovery.
+  ctx.inject(['settings'], (sctx) => {
+    const forms = sctx.settings as unknown as {
+      configure?: (presentation: { auto?: boolean }, owner?: unknown) => () => void
+    }
+    if (typeof forms.configure !== 'function') return
+    sctx.effect(() => forms.configure!({ auto: false }, ctx.fiber), 'smart-retry: settings page policy')
+  })
+
+  ctx.effect(() => async () => {
+    disposeListener()
+    disposeSessionEvents()
+    lifetime.abort(new Error('smart-retry disposed'))
+    ledger.clear()
+    retryIds.clear()
+    await Promise.allSettled([...active])
+  }, 'smart-retry: abort and drain active recovery')
+}
