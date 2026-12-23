@@ -56,8 +56,9 @@ test('no available candidate is retried even though it is a 5xx', () => {
 test('nested new_api_error body is classified without a top-level code', () => {
   const facts = readUpstreamFacts(noChannelNested)
   assert.equal(facts.upstreamCode, 'new_api_error')
-  // No formal rule names new_api_error, so nothing should claim it by code.
-  assert.equal(ruleMatches(noChannel, noChannelNested, facts), false)
+  // No rule names new_api_error by code, but the body's message states that no
+  // channel is available; the transient pattern now catches that case.
+  assert.equal(ruleMatches(noChannel, noChannelNested, facts), true)
 })
 
 test('upstream overload codes are retried', () => {

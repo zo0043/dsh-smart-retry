@@ -169,12 +169,22 @@ export const DEFAULT_RULES: readonly RuleConfig[] = Object.freeze([
       'incorrect_api_key',
       'invalid_token',
       'authentication_error',
+      'invalidapikey',
+    ],
+    // Bare-message shapes: some providers and relays return no machine code,
+    // only the provider's English sentence. Keep these short and provider-real.
+    messagePatterns: [
+      'incorrect api key',
+      'invalid api key',
+      'authentication fails',
+      'api key not valid',
     ],
     action: 'fail',
   },
   {
     label: 'quota-exhausted (terminal)',
     upstreamCodes: ['insufficient_quota', 'insufficient_balance', 'quota_exhausted', 'billing_hard_limit_reached'],
+    messagePatterns: ['insufficient quota', 'insufficient balance', 'quota exceeded'],
     action: 'fail',
   },
   {
@@ -186,7 +196,11 @@ export const DEFAULT_RULES: readonly RuleConfig[] = Object.freeze([
     // Only a 4xx is a permission decision. A relay can wrap the same words in a
     // transient 5xx, where another upstream may well serve the request.
     label: 'no-model-access (terminal)',
-    messagePatterns: ['does not have access to model'],
+    messagePatterns: [
+      'does not have access to model',
+      // OpenAI's actual wording is "You do not have access to model ...".
+      'do not have access to model',
+    ],
     statuses: [400, 401, 402, 403, 404, 422],
     action: 'fail',
   },
@@ -198,6 +212,12 @@ export const DEFAULT_RULES: readonly RuleConfig[] = Object.freeze([
       'no_channel_available',
       'model_not_available',
       'channel_error',
+    ],
+    messagePatterns: [
+      'no available channel',
+      'no available candidate',
+      'no channel available',
+      'no available upstream',
     ],
     action: 'retry',
   },
@@ -216,27 +236,47 @@ export const DEFAULT_RULES: readonly RuleConfig[] = Object.freeze([
 
 /** Structured view of one provider error body. */
 export interface UpstreamFacts {
-  /** Machine code from the JSON body (`code` / `error.code` / `error.type`). */
+  /** First machine code from the JSON body (`code` / `error.code` / `error.type`). */
   upstreamCode?: string
+  /**
+   * Every machine code found in the body, in textual order. A relay commonly
+   * wraps the real cause in a transient-looking code, so rules must be able to
+   * match any candidate rather than only the first one.
+   */
+  upstreamCodes: string[]
   /** HTTP status, from the failure or parsed out of its rendered message. */
   status?: number
   /** The text the rules match against. */
   text: string
 }
 
-const BODY_CODE = /"code"\s*:\s*"([^"]{1,120})"/
-const NESTED_ERROR_CODE = /"error"\s*:\s*\{[^}]*?"(?:code|type)"\s*:\s*"([^"]{1,120})"/
+const CODE_VALUE = /"(?:code|type)"\s*:\s*"([^"]{1,120})"/g
 const LEADING_STATUS = /^[45]\d\d\b/
 const EMBEDDED_STATUS = /\b(?:API error|error)\s*\(\s*([45]\d\d)\s*\)/
+
+/** Collect every `code` / `type` string in the body, preserving order. */
+function extractUpstreamCodes(text: string): string[] {
+  const found: string[] = []
+  const seen = new Set<string>()
+  for (const match of text.matchAll(CODE_VALUE)) {
+    const value = match[1]
+    if (value !== undefined && !seen.has(value)) {
+      seen.add(value)
+      found.push(value)
+    }
+  }
+  return found
+}
 
 /**
  * Extract the facts a rule needs from one failure.
  * @param failure - provider-neutral facts the adapter reported.
- * @returns the upstream machine code, status, and matchable text.
+ * @returns every upstream machine code, status, and matchable text.
  */
 export function readUpstreamFacts(failure: LlmFailure): UpstreamFacts {
   const text = failure.message ?? ''
-  const upstreamCode = BODY_CODE.exec(text)?.[1] ?? NESTED_ERROR_CODE.exec(text)?.[1]
+  const upstreamCodes = extractUpstreamCodes(text)
+  const upstreamCode = upstreamCodes[0]
   const parsed = Number.parseInt(
     EMBEDDED_STATUS.exec(text)?.[1] ?? LEADING_STATUS.exec(text)?.[0] ?? '',
     10,
@@ -244,6 +284,7 @@ export function readUpstreamFacts(failure: LlmFailure): UpstreamFacts {
   const status = failure.status ?? (Number.isFinite(parsed) ? parsed : undefined)
   return {
     ...upstreamCode === undefined ? {} : { upstreamCode },
+    upstreamCodes,
     ...status === undefined ? {} : { status },
     text,
   }
@@ -257,13 +298,14 @@ export function readUpstreamFacts(failure: LlmFailure): UpstreamFacts {
  * @returns true when the rule points at this failure.
  */
 export function ruleMatches(rule: RuleConfig, failure: LlmFailure, facts: UpstreamFacts): boolean {
-  const code = facts.upstreamCode?.toLowerCase()
+  const candidates = (facts.upstreamCodes ?? (facts.upstreamCode === undefined ? [] : [facts.upstreamCode]))
+    .map(candidate => candidate.toLowerCase())
   const upstreamCodes = rule.upstreamCodes ?? []
   const patterns = rule.messagePatterns ?? []
   // A rule with no fingerprint would match every failure; that is what the
   // provider's own retryPolicy is for, so require at least one positive signal.
   if (upstreamCodes.length === 0 && patterns.length === 0) return false
-  const byCode = code !== undefined && upstreamCodes.some(candidate => candidate.toLowerCase() === code)
+  const byCode = candidates.some(code => upstreamCodes.some(candidate => candidate.toLowerCase() === code))
   const byPattern = patterns.length > 0 && patternMatches(rule, facts)
   if (upstreamCodes.length > 0 && !byCode && !byPattern) return false
   if (upstreamCodes.length === 0 && !byPattern) return false
@@ -281,6 +323,67 @@ function dimensionMatches(rule: RuleConfig, failure: LlmFailure, facts: Upstream
   const statuses = rule.statuses ?? []
   if (statuses.length > 0 && (facts.status === undefined || !statuses.includes(facts.status))) return false
   return true
+}
+
+/**
+ * Whether one durable stream record already carries visible model output.
+ * Tool-call records count: replaying them would duplicate side effects.
+ */
+function streamRecordHasOutput(record: unknown): boolean {
+  if (record === null || typeof record !== 'object') return false
+  const value = record as Record<string, any>
+  if (value.type === 'tool-call-chunks') return true
+  if (value.type === 'text-chunks' || value.type === 'reasoning-chunks') {
+    const texts = Array.isArray(value.texts) ? value.texts : []
+    return texts.some((text: unknown) => typeof text === 'string' && text.length > 0)
+  }
+  if (value.type === 'chunk') {
+    const chunk = value.chunk as Record<string, any> | undefined
+    if (chunk === undefined || chunk === null) return false
+    if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+      return typeof chunk.text === 'string' && chunk.text.length > 0
+    }
+    if (chunk.type === 'tool-call-delta') {
+      return (typeof chunk.argumentsDelta === 'string' && chunk.argumentsDelta.length > 0)
+        || typeof chunk.name === 'string'
+    }
+  }
+  return false
+}
+
+/**
+ * Decide whether the attempt for this turn/step already emitted output.
+ * The agent loop appends the partial `assistant/attempt` before dispatching
+ * `agent/request-error`, so the session log is the authority here.
+ *
+ * @param session - the live session (structured to tolerate test doubles).
+ * @param turn - turn being retried.
+ * @param step - step being retried.
+ * @returns true when replaying the request would duplicate visible output.
+ */
+function attemptProducedOutput(session: unknown, turn: number, step: number): boolean {
+  const candidate = session as { ownEvents?: () => readonly unknown[] } | null | undefined
+  if (candidate === null || candidate === undefined || typeof candidate.ownEvents !== 'function') return false
+  let events: readonly unknown[]
+  try {
+    events = candidate.ownEvents()
+  } catch {
+    return false
+  }
+  if (!Array.isArray(events)) return false
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index] as Record<string, any> | undefined
+    if (event === undefined) continue
+    const data = event.data as Record<string, any> | undefined
+    if (event.type === 'step/start' && data?.turn === turn && data?.step === step) break
+    if (data?.turn !== turn || data?.step !== step) continue
+    if (event.type === 'assistant/message') return true
+    if (event.type === 'assistant/attempt') {
+      const stream = data.stream
+      if (Array.isArray(stream) && stream.some(streamRecordHasOutput)) return true
+    }
+  }
+  return false
 }
 
 function backoffDelay(
@@ -422,6 +525,17 @@ export function apply(
       return end(provider)
     }
 
+    // Never replay a request that already produced visible output: doing so
+    // duplicates tokens, billing, and tool side effects. This matters most for
+    // a stream that breaks after a 200 response has started.
+    if (attemptProducedOutput(agent.session, turn, step)) {
+      ctx.logger.warn(
+        'smart-retry: provider "%s" failed after producing output; refusing to replay the request',
+        provider,
+      )
+      return end(provider)
+    }
+
     const key = ledgerKey(String(agent.session.id), turn, step)
     const used = ledger.get(key) ?? 0
     const limit = rule.maxRetries ?? settings.maxRetries
@@ -435,10 +549,22 @@ export function apply(
       return end(provider)
     }
 
+    const ceiling = rule.maxDelayMs ?? settings.maxDelayMs
+    const retryAfter = failure.providerRetryAfterMs
+    if (settings.respectRetryAfter && retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0
+      && retryAfter > ceiling) {
+      // Retrying before the server-requested delay is worse than not retrying.
+      ctx.logger.warn(
+        'smart-retry: Retry-After %dms exceeds maxDelayMs %dms for provider "%s"; refusing to retry early',
+        retryAfter,
+        ceiling,
+        provider,
+      )
+      return end(provider)
+    }
+
     const retry = used + 1
     ledger.set(key, retry)
-
-    const ceiling = rule.maxDelayMs ?? settings.maxDelayMs
     let delayMs = backoffDelay(
       rule.initialDelayMs ?? settings.initialDelayMs,
       ceiling,
@@ -446,8 +572,7 @@ export function apply(
       retry,
       random,
     )
-    const retryAfter = failure.providerRetryAfterMs
-    if (settings.respectRetryAfter && retryAfter !== undefined && retryAfter > 0 && retryAfter <= ceiling) {
+    if (settings.respectRetryAfter && retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0) {
       delayMs = retryAfter
     }
 
@@ -520,9 +645,14 @@ export function apply(
       for (const key of ledger.keys()) {
         if (key.startsWith(prefix)) ledger.delete(key)
       }
+      for (const key of retryIds.keys()) {
+        if (key.startsWith(prefix)) retryIds.delete(key)
+      }
       return
     }
-    ledger.delete(ledgerKey(String(_session.id), event.data.turn, event.data.step))
+    const key = ledgerKey(String(_session.id), event.data.turn, event.data.step)
+    ledger.delete(key)
+    retryIds.delete(key)
   })
 
   // The page is shipped by this plugin, so suppress the schema-generated one for

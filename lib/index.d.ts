@@ -110,8 +110,14 @@ export declare const Config: z<NoInfer<Schemastery.ObjectS<NoInfer<{
 export declare const DEFAULT_RULES: readonly RuleConfig[];
 /** Structured view of one provider error body. */
 export interface UpstreamFacts {
-    /** Machine code from the JSON body (`code` / `error.code` / `error.type`). */
+    /** First machine code from the JSON body (`code` / `error.code` / `error.type`). */
     upstreamCode?: string;
+    /**
+     * Every machine code found in the body, in textual order. A relay commonly
+     * wraps the real cause in a transient-looking code, so rules must be able to
+     * match any candidate rather than only the first one.
+     */
+    upstreamCodes: string[];
     /** HTTP status, from the failure or parsed out of its rendered message. */
     status?: number;
     /** The text the rules match against. */
@@ -120,7 +126,7 @@ export interface UpstreamFacts {
 /**
  * Extract the facts a rule needs from one failure.
  * @param failure - provider-neutral facts the adapter reported.
- * @returns the upstream machine code, status, and matchable text.
+ * @returns every upstream machine code, status, and matchable text.
  */
 export declare function readUpstreamFacts(failure: LlmFailure): UpstreamFacts;
 /**

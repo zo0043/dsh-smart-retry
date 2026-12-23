@@ -1,7 +1,7 @@
 {
   "name": "dsh-smart-retry",
-  "version": "0.2.0",
-  "description": "Response-body-aware LLM request retry for DeepSeek Harness: distinguish a genuinely bad API key from a transient upstream with no available channel, and retry by upstream machine code instead of HTTP status alone.",
+  "version": "0.3.2",
+  "description": "面向 DeepSeek Harness 的响应体感知 LLM 请求重试插件：区分真正的 API 密钥错误与上游暂无可用通道等瞬时故障，按上游机器错误码而非仅按 HTTP 状态码决定是否重试。",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -12,6 +12,7 @@
     },
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
     "./client": {
       "default": "./lib/client.js"
     }
@@ -20,6 +21,7 @@
     "lib",
     "src",
     "cordis.patch.yml",
+    "locale/*.json",
     "README.md"
   ],
   "keywords": [
@@ -30,10 +32,14 @@
     "retry"
   ],
   "license": "MIT",
+  "engines": {
+    "dsh": "^0.3.0-rc.3"
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.1",
-    "@deepseek-ai/dsh-agent": "*",
-    "@deepseek-ai/dsh-llm": "*"
+    "@deepseek-ai/dsh-agent": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-settings": "^0.3.0-rc.3"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",

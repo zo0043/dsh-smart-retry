@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Smart retry",
+    "description": "Response-body-aware LLM request retry for DeepSeek Harness: distinguishes a genuinely bad API key from transient upstream failures such as no available channel, and retries by upstream machine code instead of HTTP status alone."
+  }
+}

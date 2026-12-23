@@ -1,54 +1,68 @@
 # dsh-smart-retry
 
-Response-body-aware LLM request retry for DeepSeek Harness.
+面向 DeepSeek Harness 的响应体感知 LLM 请求重试插件。
 
-## Why
+## 为什么需要
 
-The built-in `@deepseek-ai/dsh-llm-retry` executor decides purely on the
-provider-neutral `LlmFailure.code`. Relay gateways that multiplex many upstreams
-collapse distinct causes onto the same HTTP status, so a **terminal** bad
-credential and a **transient** "no upstream channel" can both arrive as `AUTH`
-or `SERVER`. A code-only policy then either gives up on something that would
-clear, or retries something that never will.
+内置的 `@deepseek-ai/dsh-llm-retry` 执行器只根据与提供商无关的
+`LlmFailure.code` 判断。同时复用多个上游的网关会把不同原因归并成同一个 HTTP
+状态码，于是**终态**的密钥错误和**瞬时**的“上游无可用通道”可能都表现为 `AUTH`
+或 `SERVER`。只看错误码的策略要么放弃本可恢复的请求，要么反复重试永远不会成功
+的请求。
 
-This plugin reads the provider's raw error body — which the pi-ai adapter keeps
-verbatim in `LlmFailure.message` as `openai API error (503): {"code":"…"}` — and
-routes on the upstream machine code.
+本插件会读取提供商返回的原始错误体——pi-ai 适配器会将其原样保留在
+`LlmFailure.message` 中，例如 `openai API error (503): {"code":"…"}`——并按
+上游机器错误码路由重试决策。
 
-## Rules
+## 规则
 
-The first matching rule wins; terminal rules are listed first so a wrapper code
-such as `upstream_error` cannot mask a permanent cause in the same body. A
-failure that matches no rule is delegated to the layers below, so the
-provider's own `retryPolicy` still applies. A failure that *does* match a
-terminal rule, or one whose retry budget is exhausted, ends the step without
-asking the layers below — otherwise the native retry policy could still retry a
-request this plugin decided was pointless.
+插件会扫描响应体中包含的**每一个** `code` / `type` 字符串；只要**任意一个**
+候选值命中规则，该规则就生效。终态规则排在前面，因此同一响应体里的包装错误码
+（例如 `upstream_error`）不会掩盖永久性原因（例如 `invalid_access_key`）。
+没有命中任何规则的失败会交给下层处理，提供商的 `retryPolicy` 仍然生效。命中
+终态规则或重试预算已耗尽的失败则直接结束本步，不再询问下层，避免原生重试策略
+继续重试插件已判定为无意义的请求。
 
-| Default rule | Signal | Action |
+| 默认规则 | 信号 | 动作 |
 | --- | --- | --- |
-| invalid-credential | `invalid_access_key`, `invalid_api_key`, … | fail fast |
-| no-upstream-channel | `no_available_candidate`, `model_not_available`, … | retry |
-| upstream-overloaded | `upstream_error`, `upstream_sse_stream_failed`, … | retry |
-| quota-exhausted | `insufficient_quota`, `insufficient_balance`, … | fail fast |
-| no-plan-subscription | message: `no active step plan subscription` | fail fast |
+| invalid-credential | `invalid_access_key`、`invalid_api_key` 等 / `Incorrect API key`、`Authentication Fails` | 快速失败 |
+| no-upstream-channel | `no_available_candidate`、`model_not_available` 等 / `no available channel` | 重试 |
+| upstream-overloaded | `upstream_error`、`upstream_sse_stream_failed` 等 | 重试 |
+| quota-exhausted | `insufficient_quota`、`insufficient_balance` 等 / `Insufficient quota` | 快速失败 |
+| no-model-access | 报错文本：`You do not have access to model …`（仅 4xx） | 快速失败 |
+| no-plan-subscription | 报错文本：`no active step plan subscription` | 快速失败 |
 
-## Settings page
+## 重试安全
 
-This plugin ships its own page instead of the schema-generated form. Open
-**插件**, pick `dsh-smart-retry`, then the `smart-retry` row; the page renders the
-global fields plus the ordered `rules` list (`upstreamCodes` /
-`messagePatterns` / `codes` / `statuses` / `action`, and the optional per-rule
-`maxRetries` / `initialDelayMs` / `maxDelayMs` overrides).
+- **输出后不重放。** 如果当前尝试已经输出可见文本或工具调用（持久化的
+  `assistant/attempt` 中已有记录），请求不会被重试；这一点对流式响应在返回
+  `200` 后失败尤其重要，重放会重复输出内容并产生重复副作用。
+- **不会缩短 `Retry-After`。** 当提供商要求的等待时间超过 `maxDelayMs` 时，
+  插件会结束本步，而不会提前重试。
+- **预算按步计算。** `maxRetries` 统计单个 step 内的尝试次数，step 或 turn
+  结束时释放。
 
-The browser half reads and writes the Host-owned config form the page provides,
-so validation, revision fencing, and the reload after a refused write stay with
-the Host. Only the fields you changed are sent. Edits are re-read on every retry
-decision, so a rule change applies to the next failure without restarting DSH.
-Leaving `rules` empty keeps the built-in defaults in force, and saving without
-touching the rules never writes them into your profile.
+## 运行要求
 
-## Configuration
+DSH `^0.3.0-rc.3`（已在 `engines.dsh` 中声明）。插件要求宿主提供
+`@deepseek-ai/cordis`、`@deepseek-ai/dsh-agent`、`@deepseek-ai/dsh-llm`
+和 `@deepseek-ai/dsh-settings`；这四项均已声明为 peer dependency。
+
+## 设置页
+
+本插件使用独立配置页，而不是模式自动生成的表单。打开**插件**页，选择
+`dsh-smart-retry`，再进入**智能重试**配置页；页面会展示全局字段以及有序的
+`rules` 列表（`upstreamCodes` / `messagePatterns` / `codes` / `statuses` /
+`action`，以及可选的单条规则覆盖项 `maxRetries` / `initialDelayMs` /
+`maxDelayMs`）。
+
+浏览器端读写的是页面提供的、由宿主管理的配置表单，因此校验、基于修订版本的
+写入保护，以及写入被拒后的重新读取仍由宿主负责。只会发送你实际改动的字段。
+每次重试决策都会重新读取配置，所以修改规则后，下一次失败即可生效，无需重启
+DSH。保持 `rules` 为空会继续使用内置默认规则；只保存其他设置、不修改规则时，
+不会把规则写入你的 profile。
+
+## 配置
 
 ```yaml
 - id: smart-retry
@@ -69,33 +83,30 @@ touching the rules never writes them into your profile.
         action: retry
 ```
 
-Each rule accepts `upstreamCodes`, `messagePatterns`, `codes` (provider-neutral
-failure codes), `statuses`, `action`, and optional per-rule `maxRetries` /
-`initialDelayMs` / `maxDelayMs`.
+每条规则支持 `upstreamCodes`、`messagePatterns`、`codes`（与提供商无关的
+失败码）、`statuses`、`action`，以及可选的单条规则覆盖项 `maxRetries` /
+`initialDelayMs` / `maxDelayMs`。
 
-## Who owns a retry
+## 谁负责重试
 
-`dsh-llm-retry` registers first and decides before this plugin ever runs, so the
-two cannot both "have" a retry decision. `mode` states which one owns it:
+`dsh-llm-retry` 先注册并在本插件之前做决定，因此两者不会同时“拥有”一次重试
+决策。`mode` 决定由谁负责：
 
-| Mode | This plugin answers for | Unmatched failures |
+| 模式 | 本插件负责 | 未命中的失败 |
 | --- | --- | --- |
-| `supplement` (default) | only the rules it matches | fall through to the native policy |
-| `exclusive` | every failure | end the step; nothing else retries |
+| `supplement`（默认） | 仅负责命中的规则 | 交给原生策略 |
+| `exclusive` | 所有失败 | 结束本步，不再由其他策略重试 |
 
-Either way a matched terminal rule (`action: fail`) and an exhausted budget are
-final: the listener returns without calling `next()`, which in a Cordis
-waterfall is decisive, so the native executor cannot turn a bad API key or an
-exhausted budget back into a retry.
+无论哪种模式，命中终态规则（`action: fail`）以及预算耗尽都是最终决定：
+监听器直接返回而不调用 `next()`，在 Cordis 的 waterfall 中这是决定性动作，
+因此原生执行器无法把无效密钥或已耗尽预算的请求重新变成重试。
 
-Use `supplement` when you only want to catch upstream codes the native policy
-gets wrong. Use `exclusive` when you want this plugin's budget and rules to be
-the whole retry story for the providers it handles.
+只想捕获原生策略判断错误的上游错误码时使用 `supplement`；想让本插件的预算和
+规则全权决定所负责提供商的重试行为时使用 `exclusive`。
 
-## Seeing a retry
+## 查看重试
 
-With `emitRetryEvents` on, every retry this plugin schedules is recorded as the
-same `llm/retry` / `llm/retry-started` pair the native executor writes, so the
-chat renders one retry node with the attempt number, the failure, and the wait,
-instead of the conversation appearing to stall. The events are display only: if
-recording fails, the retry still happens.
+开启 `emitRetryEvents` 后，本插件安排的每次重试都会记录为与原生执行器相同的
+`llm/retry` / `llm/retry-started` 事件对，聊天界面会显示一个重试节点，包含
+尝试次数、失败原因和等待时间，避免对话看起来停滞。这些事件只用于展示；即使
+记录失败，重试仍会照常进行。
