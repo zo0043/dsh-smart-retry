@@ -14,7 +14,8 @@
 import type { Context, Events } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cosmokit'
-import type { RequestErrorAction } from '@deepseek-ai/dsh-agent'
+import type { Agent, RequestErrorAction } from '@deepseek-ai/dsh-agent'
+import { createUserMessage, LLM_FAILURE_CODES } from '@deepseek-ai/dsh-llm'
 import type { LlmFailure } from '@deepseek-ai/dsh-llm'
 // Type-only: pulls the settings plugin's Context merge (ctx.settings).
 import type {} from '@deepseek-ai/dsh-settings'
@@ -233,6 +234,138 @@ export const DEFAULT_RULES: readonly RuleConfig[] = Object.freeze([
     action: 'retry',
   },
 ] as RuleConfig[])
+
+/**
+ * Turn the failure already shown in Chat into a narrow, retryable rule.
+ * Credential-looking text is refused outright: copying an API key into the
+ * profile would be much worse than asking the user to fix the connection.
+ */
+export function deriveCapturedRule(input: { code?: string; message?: string; status?: number }): RuleConfig | null {
+  const code = typeof input.code === 'string' ? input.code.trim() : ''
+  const raw = typeof input.message === 'string' ? input.message.trim() : ''
+  if (!raw || !/^[A-Z][A-Z0-9_]{0,63}$/.test(code) || STRUCTURAL_CODES.has(code)) return null
+  if (/(?:\b(?:sk-|gh[pousr]_|AIza)[A-Za-z0-9_-]{8,}|\bBearer\s+\S+|(?:api[ _-]?key|token|secret|password|authorization|cookie)["']?\s*[:=]\s*["']?[^\s"',}]+)/i.test(raw)) {
+    return null
+  }
+  const status = readUpstreamFacts({ code, message: raw, ...(input.status === undefined ? {} : { status: input.status }) }).status
+  if (status !== undefined && (!Number.isInteger(status) || status < 100 || status > 599)) return null
+  // Prefer the innermost specific code, with a value that looks like a code.
+  const specificCode = (value: string) => /^[a-z][a-z0-9_.-]{1,63}$/i.test(value)
+    && !/[a-z0-9]{24,}/i.test(value)
+    && !/^(?:error|api_error|upstream_error|server_error|new_api_error)$/i.test(value)
+  const explicitCodes = [...raw.matchAll(/"code"\s*:\s*"([^"]{1,120})"/g)].map(match => match[1]!)
+  const upstreamCode = explicitCodes.findLast(specificCode) ?? extractUpstreamCodes(raw).findLast(specificCode)
+  // For a code-less JSON response, keep only a plain error sentence.
+  const body = raw.replace(/^.*?\bAPI error\s*\(\s*\d{3}\s*\):\s*/i, '')
+  const message = (/"message"\s*:\s*"([^"\\]+)"/.exec(body)?.[1] ?? body).trim()
+  const safeMessage = /^[\p{L}\p{N}][\p{L}\p{N} ,.()!?:'’–—，。！？：、（）-]{5,239}$/u.test(message)
+    && !/\b[A-Za-z0-9_-]{24,}\b|\b[0-9a-f]{8}-[0-9a-f-]{27,}\b/i.test(message)
+    && (!/\b(?:api[ _-]?key|token|secret|password|authorization|cookie)\b/i.test(message)
+      || /^(?:incorrect|invalid|expired|missing) api key[.!]?$/i.test(message))
+  if (!upstreamCode && !safeMessage) return null
+  return {
+    label: `Captured LLM error (${upstreamCode ?? code})`,
+    ...(upstreamCode ? { upstreamCodes: [upstreamCode.toLowerCase()] } : { messagePatterns: [message] }),
+    codes: [code],
+    ...(status === undefined ? {} : { statuses: [status] }),
+    action: 'retry',
+  }
+}
+
+interface CaptureEntry {
+  options: { id?: string; name?: string }
+}
+
+interface CaptureServices {
+  commands: {
+    register(definition: {
+      name: string
+      description: string
+      input: { hint: string }
+      recordInput: false
+      handler(invocation: { agent: Agent; rawInput: string; signal: AbortSignal }): Promise<{ kind: 'success'; text: string } | { kind: 'error'; text: string }>
+    }): () => void
+  }
+  configEditor: {
+    entries(): CaptureEntry[]
+    edit(
+      entry: CaptureEntry,
+      change: (raw: Record<string, unknown>, inherited: Record<string, unknown>) => Record<string, unknown>,
+    ): Promise<void>
+  }
+  agents: { get(id: string): Agent | undefined }
+}
+
+function latestFailedTurn(agent: Agent) {
+  const event = agent.session.ownEvents().findLast(item => item.type === 'turn/end' || item.type === 'turn/start')
+  return event?.type === 'turn/end' && event.data.reason.kind === 'error' ? event : undefined
+}
+
+/** Register the user-only one-click action invoked by the button under a failed turn. */
+function registerCaptureAction(ctx: Context, snapshot: () => Config): void {
+  const lastContinued = new WeakMap<Agent, number>()
+  const pending = new WeakSet<Agent>()
+  ctx.inject(['commands', 'configEditor', 'agents'], (scope) => {
+    const services = scope as unknown as CaptureServices
+    scope.effect(() => services.commands.register({
+      name: 'smart-retry-capture',
+      description: 'Add an LLM error to smart-retry rules and continue the session with go on',
+      input: { hint: 'failed turn event sequence' },
+      recordInput: false,
+      handler: async ({ agent, rawInput, signal }) => {
+        const seq = /^\d+$/.test(rawInput.trim()) ? Number(rawInput.trim()) : NaN
+        const event = latestFailedTurn(agent)
+        const reason = event?.data.reason
+        if (services.agents.get(agent.id) !== agent || !Number.isSafeInteger(seq) || event?.seq !== seq
+          || reason?.kind !== 'error' || pending.has(agent) || lastContinued.get(agent) === seq) {
+          return { kind: 'error', text: 'The failed turn is no longer available to continue.' }
+        }
+        const failure = reason.error
+        const facts = readUpstreamFacts(failure)
+        const isRequestFailure = failure.code !== 'ABORTED' && (
+          Object.hasOwn(LLM_FAILURE_CODES, failure.code) && failure.code !== 'UNKNOWN'
+          || /^HTTP_[45]\d\d$/.test(failure.code) || facts.status !== undefined
+        )
+        const rule = isRequestFailure ? deriveCapturedRule(failure) : null
+        if (rule === null) return { kind: 'error', text: 'This error has no safe retry rule fingerprint.' }
+        if (snapshot().enabled === false) return { kind: 'error', text: 'Smart Retry is disabled.' }
+        const entry = services.configEditor.entries().find((row) =>
+          row.options.name === 'dsh-smart-retry' && row.options.id === 'smart-retry')
+        if (entry === undefined) return { kind: 'error', text: 'Smart Retry configuration is unavailable.' }
+        pending.add(agent)
+        const terminalMatch = new Error('An existing terminal rule already handles this error.')
+        let added = false
+        let saved = false
+        try {
+          await services.configEditor.edit(entry, (raw) => {
+            signal.throwIfAborted()
+            if (services.agents.get(agent.id) !== agent || latestFailedTurn(agent)?.seq !== seq) throw new Error('stale turn')
+            const configured = raw.rules
+            const current = Array.isArray(configured) && configured.length > 0
+              ? configured as RuleConfig[] : DEFAULT_RULES
+            const existing = current.find(candidate => ruleMatches(candidate, failure, facts))
+            if (existing?.action === 'retry') return raw
+            if (existing?.action === 'fail') throw terminalMatch
+            added = true
+            return { ...raw, rules: [...current, rule] }
+          })
+          saved = true
+          if (signal.aborted || services.agents.get(agent.id) !== agent || latestFailedTurn(agent)?.seq !== seq) {
+            return { kind: 'error', text: 'The retry rule is available, but the session changed before go on could be sent.' }
+          }
+          agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go on' }], source: { kind: 'user' } }))
+          lastContinued.set(agent, seq)
+          return { kind: 'success', text: added ? 'Retry rule added. Sent go on.' : 'Retry rule already covers this error. Sent go on.' }
+        } catch (error) {
+          if (error === terminalMatch) return { kind: 'error', text: terminalMatch.message }
+          return { kind: 'error', text: saved ? 'The retry rule is available, but go on could not be sent.' : 'Could not save the retry rule.' }
+        } finally {
+          pending.delete(agent)
+        }
+      },
+    }), 'smart-retry: capture command')
+  })
+}
 
 /** Structured view of one provider error body. */
 export interface UpstreamFacts {
@@ -658,6 +791,8 @@ export function apply(
   // The page is shipped by this plugin, so suppress the schema-generated one for
   // the same entry; the page itself reads and writes through the Host-owned
   // config form, which owns validation, revision fencing, and recovery.
+  registerCaptureAction(ctx, snapshot)
+
   ctx.inject(['settings'], (sctx) => {
     const forms = sctx.settings as unknown as {
       configure?: (presentation: { auto?: boolean }, owner?: unknown) => () => void

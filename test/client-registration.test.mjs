@@ -9,8 +9,9 @@ test('browser half registers its configuration page', () => {
   new Function('window', source)(window)
 
   const react = {
-    createElement: () => null,
+    createElement: (tag, props, ...children) => ({ tag, props, children }),
     useState: (value) => [value, () => {}],
+    useRef: (current) => ({ current }),
     useEffect: () => {},
   }
   const module = registration.factory((id) => {
@@ -19,12 +20,19 @@ test('browser half registers its configuration page', () => {
   })
 
   const registrations = []
+  const calls = []
   const makeScope = () => ({
     locale: { bind: () => (key) => key, register: () => () => {} },
+    remote: { commands: {
+      async execute(...args) {
+        calls.push(args)
+        return { ok: true, value: { result: { kind: 'success' } } }
+      },
+    } },
     slots: {
       inject: (_key, callback) => callback(),
-      register: (options) => {
-        registrations.push(options)
+      register: (options, render) => {
+        registrations.push({ ...options, render })
         return () => {}
       },
     },
@@ -34,7 +42,25 @@ test('browser half registers its configuration page', () => {
 
   module.apply(makeScope())
 
-  assert.equal(registrations.length, 1)
-  assert.equal(registrations[0].name, 'plugins.row.config')
-  assert.equal(registrations[0].key, 'dsh-smart-retry#smart-retry')
+  assert.equal(registrations.find(row => row.name === 'plugins.row.config')?.key, 'dsh-smart-retry#smart-retry')
+  const capture = registrations.find(row => row.name === 'conversation.chat.turnTail')
+  assert.ok(capture, 'contributes beside the failed turn')
+  const chat = {
+    timeline: { turnOrder: [1] },
+    locations: { getTurn: () => ['error'] },
+    nodes: new Map([['error', { kind: 'turn-error', data: { code: 'AUTH', message: '', seq: 9 } }]]),
+  }
+  const props = {
+    turn: { turn: 1 }, useChat: select => select(chat), useAccess: () => true,
+    ...capture.inject('session-one'),
+  }
+  const button = capture.render(props).children[0]
+  assert.equal(button.tag, 'button')
+  return button.props.onClick().then(() => {
+    assert.deepEqual(calls, [['session-one', '/smart-retry-capture 9', []]])
+    assert.equal(capture.render({ ...props, useAccess: () => false }), null)
+    assert.equal(capture.render({ ...props, turn: { turn: 0 } }), null)
+    chat.nodes.get('error').data = { code: 'INTERRUPTED', message: 'Interrupted', seq: 9 }
+    assert.equal(capture.render(props), null)
+  })
 })

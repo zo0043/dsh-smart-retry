@@ -1,6 +1,6 @@
 {
   "name": "dsh-smart-retry",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "面向 DeepSeek Harness 的响应体感知 LLM 请求重试插件：区分真正的 API 密钥错误与上游暂无可用通道等瞬时故障，按上游机器错误码而非仅按 HTTP 状态码决定是否重试。",
   "type": "module",
   "main": "lib/index.js",

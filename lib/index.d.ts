@@ -108,6 +108,16 @@ export declare const Config: z<NoInfer<Schemastery.ObjectS<NoInfer<{
  * even when the same HTTP status also carries transient upstream codes.
  */
 export declare const DEFAULT_RULES: readonly RuleConfig[];
+/**
+ * Turn the failure already shown in Chat into a narrow, retryable rule.
+ * Credential-looking text is refused outright: copying an API key into the
+ * profile would be much worse than asking the user to fix the connection.
+ */
+export declare function deriveCapturedRule(input: {
+    code?: string;
+    message?: string;
+    status?: number;
+}): RuleConfig | null;
 /** Structured view of one provider error body. */
 export interface UpstreamFacts {
     /** First machine code from the JSON body (`code` / `error.code` / `error.type`). */
