@@ -1,6 +1,6 @@
 {
   "name": "dsh-smart-retry",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "面向 DeepSeek Harness 的响应体感知 LLM 请求重试插件：区分真正的 API 密钥错误与上游暂无可用通道等瞬时故障，按上游机器错误码而非仅按 HTTP 状态码决定是否重试。",
   "type": "module",
   "main": "lib/index.js",
@@ -33,15 +33,21 @@
   ],
   "license": "MIT",
   "engines": {
-    "dsh": "^0.3.0-rc.3"
+    "dsh": ">=0.4.0-alpha.1 <0.5.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1",
-    "@deepseek-ai/dsh-agent": "^0.3.0-rc.3",
-    "@deepseek-ai/dsh-llm": "^0.3.0-rc.3",
-    "@deepseek-ai/dsh-settings": "^0.3.0-rc.3"
+    "@deepseek-ai/cordis": "^4.2.2-alpha.3",
+    "@deepseek-ai/dsh-agent": ">=0.4.0-alpha.1 <0.5.0",
+    "@deepseek-ai/dsh-llm": ">=0.4.0-alpha.1 <0.5.0",
+    "@deepseek-ai/dsh-settings": ">=0.4.0-alpha.1 <0.5.0"
   },
   "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.2-alpha.3",
+    "@deepseek-ai/cosmokit": "1.10.2-alpha.3",
+    "@deepseek-ai/dsh-agent": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-session": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-settings": "0.4.0-alpha.1",
     "@types/node": "^24.19.2",
     "typescript": "^5.9.3"
   },
@@ -63,6 +69,6 @@
     }
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.20.1"
+    "@deepseek-ai/schemastery": "^3.20.2-alpha.3"
   }
 }

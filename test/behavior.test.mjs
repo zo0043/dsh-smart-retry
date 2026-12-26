@@ -6,7 +6,7 @@ import { apply, DEFAULT_RULES } from '../lib/index.js'
 
 /**
  * Build a plugin context that records event listeners instead of dispatching,
- * so each case can drive `agent/request-error` directly and observe the
+ * so each case can drive `agent/request-finish` directly and observe the
  * decision the plugin hands back to the agent loop.
  */
 function harness(config = {}) {
@@ -22,7 +22,7 @@ function harness(config = {}) {
     warn: (...args) => logs.push(args.map(String).join(' ')),
   }
   apply(ctx, { initialDelayMs: 1, maxDelayMs: 2, jitterRatio: 0, ...config })
-  const fire = (payload, next) => handlers.get('agent/request-error')(payload, next)
+  const fire = (payload, next) => handlers.get('agent/request-finish')(payload, next)
   return { ctx, handlers, logs, fire }
 }
 
@@ -31,14 +31,19 @@ const failure = (overrides) => ({ message: '', code: 'SERVER', ...overrides })
 const agent = { session: { id: 'session-1' } }
 
 function payload(overrides = {}) {
+  const { provider = 'api', failure: f, reason, config, ...rest } = overrides
   return {
     agent,
     turn: 1,
     step: 1,
-    provider: 'api',
+    attemptId: 'attempt-1',
+    config: config ?? { provider, model: 'test-model' },
+    reason: reason ?? { kind: 'error', failure: f },
+    startTime: 1000,
+    endTime: 1010,
     signal: new AbortController().signal,
     retryPolicy: undefined,
-    ...overrides,
+    ...rest,
   }
 }
 
@@ -78,10 +83,10 @@ test('terminal messages override transient wrapper codes behind a 4xx status', a
 test('matched zero budget stops a previously registered retry listener', async () => {
   const ctx = new Context()
   ctx.logger = {info(){}, warn(){}}
-  ctx.on('agent/request-error', async () => ({kind:'retry'}))
+  ctx.on('agent/request-finish', async () => ({kind:'retry'}))
   apply(ctx, {maxRetries:0})
   for (const f of [BAD_KEY, NO_CHANNEL]) {
-    assert.equal(await ctx.waterfall('agent/request-error', payload({failure:f}), async () => undefined), undefined)
+    assert.equal(await ctx.waterfall('agent/request-finish', payload({failure:f}), async () => undefined), undefined)
   }
 })
 
@@ -94,12 +99,14 @@ test('structural recovery codes are delegated so built-in repair can run', async
     message: '{"code":"upstream_error","message":"maximum context length is 128000 tokens"}',
   })
   let delegated = false
+  const beforeResend = async () => {}
   const decision = await fire(payload({ failure: overflow }), async () => {
     delegated = true
-    return { kind: 'retry' }
+    return { kind: 'retry', beforeResend }
   })
   assert.equal(delegated, true)
-  assert.deepEqual(decision, { kind: 'retry' })
+  assert.deepEqual(decision, { kind: 'retry', beforeResend })
+  assert.equal(decision.beforeResend, beforeResend)
 })
 
 test('a model-access message is terminal only behind a 4xx status', async () => {
@@ -184,11 +191,66 @@ test('an aborted request never schedules a retry', async () => {
   const controller = new AbortController()
   controller.abort()
   let delegated = false
-  await fire(payload({ failure: NO_CHANNEL, signal: controller.signal }), async () => {
+  await fire(payload({ reason: { kind: 'aborted', failure: NO_CHANNEL }, signal: controller.signal }), async () => {
     delegated = true
     return undefined
   })
   assert.equal(delegated, true)
+})
+
+test('aborted finish reason with live turn signal still applies rules', async () => {
+  const { fire } = harness({ maxRetries: 2 })
+  const retryDecision = await fire(
+    payload({ reason: { kind: 'aborted', failure: NO_CHANNEL } }),
+    async () => undefined,
+  )
+  assert.deepEqual(retryDecision, { kind: 'retry' })
+
+  let delegated = false
+  const failDecision = await fire(
+    payload({ reason: { kind: 'aborted', failure: BAD_KEY } }),
+    async () => {
+      delegated = true
+      return { kind: 'retry' }
+    },
+  )
+  assert.equal(failDecision, undefined)
+  assert.equal(delegated, false)
+})
+
+test('non-failure finish reasons (stop, tool-calls, max-tokens) always delegate via next()', async () => {
+  for (const mode of ['supplement', 'exclusive']) {
+    const { fire } = harness({ mode })
+    for (const reason of [
+      { kind: 'stop' },
+      { kind: 'tool-calls' },
+      { kind: 'max-tokens' },
+      { kind: 'max-tokens', maxTokens: 512 },
+    ]) {
+      let delegated = false
+      const decision = await fire(payload({ reason }), async () => {
+        delegated = true
+        return undefined
+      })
+      assert.equal(delegated, true, `expected delegation for ${reason.kind} in ${mode} mode`)
+      assert.equal(decision, undefined)
+    }
+  }
+})
+
+test('downstream retry action with beforeResend is preserved verbatim on max-tokens and stop', async () => {
+  for (const mode of ['supplement', 'exclusive']) {
+    const { fire } = harness({ mode })
+    for (const reason of [{ kind: 'max-tokens', maxTokens: 256 }, { kind: 'stop' }]) {
+      let ran = false
+      const beforeResend = async () => { ran = true }
+      const decision = await fire(payload({ reason }), async () => ({ kind: 'retry', beforeResend }))
+      assert.equal(decision?.kind, 'retry', `expected retry passthrough for ${reason.kind} in ${mode} mode`)
+      assert.equal(decision?.beforeResend, beforeResend)
+      await decision.beforeResend()
+      assert.equal(ran, true)
+    }
+  }
 })
 
 test('default rules cover the documented terminal and transient cases', () => {

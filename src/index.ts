@@ -11,10 +11,10 @@
  * @module dsh-smart-retry
  */
 
-import type { Context, Events } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cosmokit'
-import type { Agent, RequestErrorAction } from '@deepseek-ai/dsh-agent'
+import type { Agent, RequestFinishAction, RequestFinishPayload } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, LLM_FAILURE_CODES } from '@deepseek-ai/dsh-llm'
 import type { LlmFailure } from '@deepseek-ai/dsh-llm'
 // Type-only: pulls the settings plugin's Context merge (ctx.settings).
@@ -486,8 +486,9 @@ function streamRecordHasOutput(record: unknown): boolean {
 
 /**
  * Decide whether the attempt for this turn/step already emitted output.
- * The agent loop appends the partial `assistant/attempt` before dispatching
- * `agent/request-error`, so the session log is the authority here.
+ * For failed (`error` / `aborted`) attempts, the agent loop appends the partial
+ * `assistant/attempt` before dispatching `agent/request-finish`, so the session
+ * log is the authority here.
  *
  * @param session - the live session (structured to tolerate test doubles).
  * @param turn - turn being retried.
@@ -604,9 +605,9 @@ export function apply(
   /** One stable `llm/retry` id per (session, turn, step) chain, as the format requires. */
   const retryIds = new Map<string, string>()
   const lifetime = new AbortController()
-  const active = new Set<Promise<RequestErrorAction>>()
+  const active = new Set<Promise<RequestFinishAction>>()
 
-  function track(operation: Promise<RequestErrorAction>): Promise<RequestErrorAction> {
+  function track(operation: Promise<RequestFinishAction>): Promise<RequestFinishAction> {
     const tracked = operation.finally(() => active.delete(tracked))
     active.add(tracked)
     return tracked
@@ -626,20 +627,25 @@ export function apply(
    * calling `next()` is decisive, so the native executor never runs for this
    * failure — that is what makes "no retry" mean no retry at all.
    */
-  function end(provider: string): RequestErrorAction {
+  function end(provider: string): RequestFinishAction {
     ctx.logger.info('smart-retry: stop recovery for provider "%s"', provider)
     return undefined
   }
 
   async function recover(
-    { agent, turn, step, provider, failure, signal }:
-    Parameters<Events['agent/request-error']>[0],
-    next: () => Promise<RequestErrorAction>,
-  ): Promise<RequestErrorAction> {
+    { agent, turn, step, config: { provider }, reason, signal }: RequestFinishPayload,
+    next: () => Promise<RequestFinishAction>,
+  ): Promise<RequestFinishAction> {
+    // Only failed attempts (`error` or `aborted`) belong to this retry plugin.
+    // Non-failure finishes (`stop`, `tool-calls`, `max-tokens`, etc.) always
+    // delegate via `next()`, even in `exclusive` mode, so downstream listeners
+    // (such as `max-tokens` compaction with `beforeResend`) keep working.
+    if (reason.kind !== 'error' && reason.kind !== 'aborted') return next()
+    const { failure } = reason
     const settings = live()
     if (!settings.enabled) return next()
     if (settings.providers.length > 0 && !settings.providers.includes(provider)) return next()
-    if (signal.aborted || ctx.fiber.uid === null) return next()
+    if (signal.aborted || ctx.fiber.uid === null || lifetime.signal.aborted) return next()
     if (STRUCTURAL_CODES.has(failure.code)) return next()
 
     // In exclusive mode this plugin owns every decision: an unmatched failure
@@ -759,7 +765,7 @@ export function apply(
   }
 
   // Run before the native retry wrapper, including its always-mode fallback.
-  const disposeListener = ctx.on('agent/request-error', (payload, next) => track(recover(payload, next)), { prepend: true })
+  const disposeListener = ctx.on('agent/request-finish', (payload, next) => track(recover(payload, next)), { prepend: true })
 
   // Visible evidence that the plugin mounted and how many rules it will apply.
   const startupRules = live().rules
