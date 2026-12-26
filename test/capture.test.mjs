@@ -115,3 +115,82 @@ test('a missing upstream code falls back to a bounded message pattern', async ()
   assert.deepEqual(rule.messagePatterns, ['upstream temporarily unavailable'])
   assert.equal(rule.action, 'retry')
 })
+
+// A real Cloudflare Error 1033 body (api.zero43.top tunnel down). The machine
+// name is in `error_name`, and there is no `message` field at all.
+const CLOUDFLARE = {
+  code: 'SERVER',
+  status: 530,
+  message: '530 {"type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1033/","title":"Error 1033: Cloudflare Tunnel error","status":530,"detail":"The host is configured as a Cloudflare Tunnel, but Cloudflare is currently unable to reach it.","error_code":1033,"error_name":"tunnel_error","error_category":"config","retryable":true,"retry_after":120,"timestamp":"2026-12-25T19:13:55Z"}',
+}
+
+test('Cloudflare error_name is captured as a safe upstream code', async () => {
+  const { deriveCapturedRule, readUpstreamFacts, ruleMatches } = await import('../lib/index.js')
+  const rule = deriveCapturedRule(CLOUDFLARE)
+  assert.ok(rule, 'a rule is derived from the Cloudflare body')
+  assert.deepEqual(rule.upstreamCodes, ['tunnel_error'])
+  assert.equal(rule.messagePatterns, undefined)
+  assert.deepEqual(rule.codes, ['SERVER'])
+  assert.deepEqual(rule.statuses, [530])
+  assert.equal(ruleMatches(rule, CLOUDFLARE, readUpstreamFacts(CLOUDFLARE)), true)
+})
+
+test('the upstream error_name is visible to rule matching', async () => {
+  const { readUpstreamFacts } = await import('../lib/index.js')
+  assert.ok(readUpstreamFacts(CLOUDFLARE).upstreamCodes.includes('tunnel_error'))
+})
+
+test('a JSON error without message falls back to its title', async () => {
+  const { deriveCapturedRule } = await import('../lib/index.js')
+  const rule = deriveCapturedRule({
+    code: 'SERVER',
+    message: '{"title":"Upstream temporarily unavailable","error_code":503}',
+  })
+  assert.ok(rule)
+  assert.equal(rule.upstreamCodes, undefined)
+  assert.deepEqual(rule.messagePatterns, ['Upstream temporarily unavailable'])
+})
+
+test('an existing retry rule covering the error sends go on without editing the profile', async () => {
+  const ctx = new Context()
+  ctx.logger = { info() {}, warn() {} }
+  const goOn = []
+  const agent = { id: 's5', session: { id: 's5' }, followup(message) { goOn.push(message) } }
+  const config = {
+    rules: [{
+      label: 'network-timeout (retry)',
+      messagePatterns: ['Cloudflare Tunnel error'],
+      action: 'retry',
+    }],
+  }
+  const { run } = setup(ctx, agent, {
+    entries() { assert.fail('must not look up an editor entry') },
+    async edit() { assert.fail('must not write the profile') },
+  }, config, CLOUDFLARE)
+  const result = await run()
+  assert.equal(result.kind, 'success')
+  assert.match(result.text, /already covers/)
+  assert.equal(goOn.length, 1)
+  assert.equal(goOn[0].content[0].text, 'go on')
+  assert.deepEqual(config.rules.map(rule => rule.label), ['network-timeout (retry)'])
+})
+
+test('an existing terminal rule also blocks a fingerprint-less error', async () => {
+  const ctx = new Context()
+  ctx.logger = { info() {}, warn() {} }
+  const agent = { id: 's6', session: {}, followup() { assert.fail('must not continue') } }
+  const config = {
+    rules: [{
+      label: 'tunnel terminal',
+      messagePatterns: ['Cloudflare Tunnel error'],
+      action: 'fail',
+    }],
+  }
+  const { run } = setup(ctx, agent, {
+    entries() { assert.fail('must not look up an editor entry') },
+    async edit() { assert.fail('must not write the profile') },
+  }, config, CLOUDFLARE)
+  const result = await run()
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /terminal rule/)
+})

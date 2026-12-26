@@ -253,11 +253,13 @@ export function deriveCapturedRule(input: { code?: string; message?: string; sta
   const specificCode = (value: string) => /^[a-z][a-z0-9_.-]{1,63}$/i.test(value)
     && !/[a-z0-9]{24,}/i.test(value)
     && !/^(?:error|api_error|upstream_error|server_error|new_api_error)$/i.test(value)
-  const explicitCodes = [...raw.matchAll(/"code"\s*:\s*"([^"]{1,120})"/g)].map(match => match[1]!)
+  const explicitCodes = [...raw.matchAll(/"(?:code|error_name)"\s*:\s*"([^"]{1,120})"/g)].map(match => match[1]!)
   const upstreamCode = explicitCodes.findLast(specificCode) ?? extractUpstreamCodes(raw).findLast(specificCode)
-  // For a code-less JSON response, keep only a plain error sentence.
+  // For a code-less JSON response, keep only a plain error sentence: prefer
+  // `message`, then `title` / `detail` (Cloudflare puts its explanation there).
   const body = raw.replace(/^.*?\bAPI error\s*\(\s*\d{3}\s*\):\s*/i, '')
-  const message = (/"message"\s*:\s*"([^"\\]+)"/.exec(body)?.[1] ?? body).trim()
+  const field = (name: string) => new RegExp(`"${name}"\\s*:\\s*"([^"\\\\]+)"`).exec(body)?.[1]
+  const message = (field('message') ?? field('title') ?? field('detail') ?? body).trim()
   const safeMessage = /^[\p{L}\p{N}][\p{L}\p{N} ,.()!?:'’–—，。！？：、（）-]{5,239}$/u.test(message)
     && !/\b[A-Za-z0-9_-]{24,}\b|\b[0-9a-f]{8}-[0-9a-f-]{27,}\b/i.test(message)
     && (!/\b(?:api[ _-]?key|token|secret|password|authorization|cookie)\b/i.test(message)
@@ -326,30 +328,46 @@ function registerCaptureAction(ctx: Context, snapshot: () => Config): void {
           Object.hasOwn(LLM_FAILURE_CODES, failure.code) && failure.code !== 'UNKNOWN'
           || /^HTTP_[45]\d\d$/.test(failure.code) || facts.status !== undefined
         )
-        const rule = isRequestFailure ? deriveCapturedRule(failure) : null
-        if (rule === null) return { kind: 'error', text: 'This error has no safe retry rule fingerprint.' }
+        if (!isRequestFailure) return { kind: 'error', text: 'This error has no safe retry rule fingerprint.' }
         if (snapshot().enabled === false) return { kind: 'error', text: 'Smart Retry is disabled.' }
-        const entry = services.configEditor.entries().find((row) =>
+        // An already-configured rule decides the failure before any fingerprint
+        // is required: a covering retry rule only needs the go on, and a
+        // terminal rule keeps blocking the continuation as before.
+        const settings = snapshot()
+        const configured = settings.rules
+        const current = Array.isArray(configured) && configured.length > 0
+          ? configured as RuleConfig[] : DEFAULT_RULES
+        const existing = current.find(candidate => ruleMatches(candidate, failure, facts))
+        if (existing?.action === 'fail') {
+          return { kind: 'error', text: 'An existing terminal rule already handles this error.' }
+        }
+        const covered = existing?.action === 'retry'
+        const addition: RuleConfig | null = covered ? null : deriveCapturedRule(failure)
+        if (!covered && addition === null) return { kind: 'error', text: 'This error has no safe retry rule fingerprint.' }
+        const entry = covered ? undefined : services.configEditor.entries().find((row) =>
           row.options.name === 'dsh-smart-retry' && row.options.id === 'smart-retry')
-        if (entry === undefined) return { kind: 'error', text: 'Smart Retry configuration is unavailable.' }
+        if (!covered && entry === undefined) return { kind: 'error', text: 'Smart Retry configuration is unavailable.' }
         pending.add(agent)
         const terminalMatch = new Error('An existing terminal rule already handles this error.')
         let added = false
-        let saved = false
+        let saved = covered
         try {
-          await services.configEditor.edit(entry, (raw) => {
-            signal.throwIfAborted()
-            if (services.agents.get(agent.id) !== agent || latestFailedTurn(agent)?.seq !== seq) throw new Error('stale turn')
-            const configured = raw.rules
-            const current = Array.isArray(configured) && configured.length > 0
-              ? configured as RuleConfig[] : DEFAULT_RULES
-            const existing = current.find(candidate => ruleMatches(candidate, failure, facts))
-            if (existing?.action === 'retry') return raw
-            if (existing?.action === 'fail') throw terminalMatch
-            added = true
-            return { ...raw, rules: [...current, rule] }
-          })
-          saved = true
+          if (!covered && entry !== undefined) {
+            const rule = addition
+            await services.configEditor.edit(entry, (raw) => {
+              signal.throwIfAborted()
+              if (services.agents.get(agent.id) !== agent || latestFailedTurn(agent)?.seq !== seq) throw new Error('stale turn')
+              const configured = raw.rules
+              const current = Array.isArray(configured) && configured.length > 0
+                ? configured as RuleConfig[] : DEFAULT_RULES
+              const existing = current.find(candidate => ruleMatches(candidate, failure, facts))
+              if (existing?.action === 'retry') return raw
+              if (existing?.action === 'fail') throw terminalMatch
+              added = true
+              return { ...raw, rules: [...current, rule] }
+            })
+            saved = true
+          }
           if (signal.aborted || services.agents.get(agent.id) !== agent || latestFailedTurn(agent)?.seq !== seq) {
             return { kind: 'error', text: 'The retry rule is available, but the session changed before go on could be sent.' }
           }
@@ -383,7 +401,7 @@ export interface UpstreamFacts {
   text: string
 }
 
-const CODE_VALUE = /"(?:code|type)"\s*:\s*"([^"]{1,120})"/g
+const CODE_VALUE = /"(?:code|type|error_name)"\s*:\s*"([^"]{1,120})"/g
 const LEADING_STATUS = /^[45]\d\d\b/
 const EMBEDDED_STATUS = /\b(?:API error|error)\s*\(\s*([45]\d\d)\s*\)/
 
