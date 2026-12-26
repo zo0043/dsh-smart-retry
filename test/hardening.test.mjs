@@ -15,7 +15,7 @@ function harness(config = {}) {
   ctx.logger = { info() {}, warn() {}, error() {} }
   apply(ctx, { initialDelayMs: 1, maxDelayMs: 2, jitterRatio: 0, ...config })
   return {
-    fire: (payload, next = async () => undefined) => handlers.get('agent/request-error')(payload, next),
+    fire: (payload, next = async () => undefined) => handlers.get('agent/request-finish')(payload, next),
   }
 }
 
@@ -26,14 +26,19 @@ const NO_CHANNEL = {
 }
 
 function payload(overrides = {}) {
+  const { provider = 'api', failure, reason, config, ...rest } = overrides
   return {
     agent: { session: { id: 'session-1' } },
     turn: 1,
     step: 1,
-    provider: 'api',
+    attemptId: 'attempt-1',
+    config: config ?? { provider, model: 'test-model' },
+    reason: reason ?? { kind: 'error', failure },
+    startTime: 1000,
+    endTime: 1010,
     signal: new AbortController().signal,
     retryPolicy: undefined,
-    ...overrides,
+    ...rest,
   }
 }
 

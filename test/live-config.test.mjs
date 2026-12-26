@@ -9,9 +9,19 @@ function harness(config) {
   ctx.on = (e, fn) => { handlers.set(e, fn); return () => {} }
   ctx.logger = { info: () => {}, warn: () => {} }
   apply(ctx, config)
-  return (failure) => handlers.get('agent/request-error')(
-    { agent: { session: { id: 's1' } }, turn: 1, step: 1, provider: 'api',
-      failure, retryPolicy: undefined, signal: new AbortController().signal },
+  return (failure) => handlers.get('agent/request-finish')(
+    {
+      agent: { session: { id: 's1' } },
+      turn: 1,
+      step: 1,
+      attemptId: 'attempt-1',
+      config: { provider: 'api', model: 'test-model' },
+      reason: { kind: 'error', failure },
+      startTime: 1000,
+      endTime: 1010,
+      retryPolicy: undefined,
+      signal: new AbortController().signal,
+    },
     async () => undefined,
   )
 }
@@ -47,4 +57,13 @@ test('disabling the plugin live takes effect', async () => {
   assert.deepEqual(await fire(NO_CHANNEL), { kind: 'retry' })
   config.enabled = false
   assert.equal(await fire(NO_CHANNEL), undefined, '关闭后应立即不再重试')
+})
+
+test('volatile config handle updates apply on the next request-finish decision', async () => {
+  let current = { initialDelayMs: 1, maxDelayMs: 1, jitterRatio: 0, enabled: true }
+  const volatileHandle = { get: () => current }
+  const fire = harness(volatileHandle)
+  assert.deepEqual(await fire(NO_CHANNEL), { kind: 'retry' })
+  current = { ...current, enabled: false }
+  assert.equal(await fire(NO_CHANNEL), undefined)
 })

@@ -21,6 +21,7 @@ test('browser half registers its configuration page', () => {
 
   const registrations = []
   const calls = []
+  const injectedDeps = []
   const makeScope = () => ({
     locale: { bind: () => (key) => key, register: () => () => {} },
     remote: { commands: {
@@ -37,11 +38,15 @@ test('browser half registers its configuration page', () => {
       },
     },
     effect: (callback) => callback(),
-    inject: (_deps, callback) => callback(makeScope()),
+    inject: (deps, callback) => {
+      injectedDeps.push(deps)
+      return callback(makeScope())
+    },
   })
 
   module.apply(makeScope())
 
+  assert.ok(injectedDeps.some(deps => Array.isArray(deps) && deps.includes('remote:commands')), 'uses DSH 0.4 remote:commands service key')
   assert.equal(registrations.find(row => row.name === 'plugins.row.config')?.key, 'dsh-smart-retry#smart-retry')
   const capture = registrations.find(row => row.name === 'conversation.chat.turnTail')
   assert.ok(capture, 'contributes beside the failed turn')
