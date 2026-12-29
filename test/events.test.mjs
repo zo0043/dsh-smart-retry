@@ -30,11 +30,27 @@ function harness(config = {}) {
 
 const NO_CHANNEL = { code: 'SERVER', status: 503, message: '{"code":"no_available_candidate"}' }
 
+function requestFinishPayload(s, overrides = {}) {
+  return {
+    agent: { session: s },
+    turn: 1,
+    step: 1,
+    attemptId: 'attempt-1',
+    config: { provider: 'api', model: 'test-model' },
+    reason: { kind: 'error', failure: NO_CHANNEL },
+    startTime: 1000,
+    endTime: 1010,
+    retryPolicy: undefined,
+    signal: new AbortController().signal,
+    ...overrides,
+  }
+}
+
 test('a scheduled retry becomes a llm/retry event the chat UI can render', async () => {
   const { handlers } = harness()
   const s = session()
-  const payload = { agent: { session: s }, turn: 2, step: 3, provider: 'api', failure: NO_CHANNEL, signal: new AbortController().signal }
-  const decision = await handlers.get('agent/request-error')(payload, async () => undefined)
+  const payload = requestFinishPayload(s, { turn: 2, step: 3 })
+  const decision = await handlers.get('agent/request-finish')(payload, async () => undefined)
   assert.deepEqual(decision, { kind: 'retry' })
   const types = s.events.map(e => e.type)
   assert.deepEqual(types, ['llm/retry', 'llm/retry-started'])
@@ -51,8 +67,8 @@ test('a scheduled retry becomes a llm/retry event the chat UI can render', async
 test('one policy chain keeps one retryId, as the session format requires', async () => {
   const { handlers } = harness()
   const s = session()
-  const call = () => handlers.get('agent/request-error')(
-    { agent: { session: s }, turn: 1, step: 1, provider: 'api', failure: NO_CHANNEL, signal: new AbortController().signal },
+  const call = () => handlers.get('agent/request-finish')(
+    requestFinishPayload(s),
     async () => undefined,
   )
   await call()
@@ -69,8 +85,8 @@ test('a recording failure never changes the retry decision', async () => {
   const { handlers, logs } = harness()
   const s = session()
   s.append = () => { throw new Error('append refused') }
-  const decision = await handlers.get('agent/request-error')(
-    { agent: { session: s }, turn: 1, step: 1, provider: 'api', failure: NO_CHANNEL, signal: new AbortController().signal },
+  const decision = await handlers.get('agent/request-finish')(
+    requestFinishPayload(s),
     async () => undefined,
   )
   assert.deepEqual(decision, { kind: 'retry' })
@@ -80,8 +96,8 @@ test('a recording failure never changes the retry decision', async () => {
 test('turning the events off keeps retry working without recording', async () => {
   const { handlers } = harness({ emitRetryEvents: false })
   const s = session()
-  const decision = await handlers.get('agent/request-error')(
-    { agent: { session: s }, turn: 1, step: 1, provider: 'api', failure: NO_CHANNEL, signal: new AbortController().signal },
+  const decision = await handlers.get('agent/request-finish')(
+    requestFinishPayload(s),
     async () => undefined,
   )
   assert.deepEqual(decision, { kind: 'retry' })

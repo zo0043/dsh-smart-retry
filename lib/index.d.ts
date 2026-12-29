@@ -74,34 +74,27 @@ export interface Config {
     /** Honor a provider-supplied `Retry-After` when it is below `maxDelayMs`. */
     respectRetryAfter?: boolean;
     /**
+     * Coalesce retry delays across concurrent agents/sessions hitting transient
+     * failures on the same provider so Hive seats do not trigger a retry storm.
+     */
+    coalesceProviderBackoff?: boolean;
+    /**
+     * Consecutive transient failures on the same provider before opening the
+     * circuit breaker and failing fast. Set to `0` (default) to disable.
+     */
+    circuitBreakerThreshold?: number;
+    /**
+     * Milliseconds an open provider circuit breaker stays open before admitting
+     * a single half-open recovery probe.
+     */
+    circuitBreakerCooldownMs?: number;
+    /**
      * Ordered rules; the first match wins. An unmatched failure is delegated to
      * the layers below, so the configured `retryPolicy` still applies.
      */
     rules?: RuleConfig[];
 }
-export declare const Config: z<NoInfer<Schemastery.ObjectS<NoInfer<{
-    enabled: z<boolean, boolean, "defined">;
-    mode: z<"supplement" | "exclusive", "supplement" | "exclusive", "defined">;
-    providers: z<string[], string[], "defined">;
-    emitRetryEvents: z<boolean, boolean, "defined">;
-    maxRetries: z<number, number, "defined">;
-    initialDelayMs: z<number, number, "defined">;
-    maxDelayMs: z<number, number, "defined">;
-    jitterRatio: z<number, number, "defined">;
-    respectRetryAfter: z<boolean, boolean, "defined">;
-    rules: z<RuleConfig[], RuleConfig[], "defined">;
-}>>>, NoInfer<Schemastery.ObjectT<NoInfer<{
-    enabled: z<boolean, boolean, "defined">;
-    mode: z<"supplement" | "exclusive", "supplement" | "exclusive", "defined">;
-    providers: z<string[], string[], "defined">;
-    emitRetryEvents: z<boolean, boolean, "defined">;
-    maxRetries: z<number, number, "defined">;
-    initialDelayMs: z<number, number, "defined">;
-    maxDelayMs: z<number, number, "defined">;
-    jitterRatio: z<number, number, "defined">;
-    respectRetryAfter: z<boolean, boolean, "defined">;
-    rules: z<RuleConfig[], RuleConfig[], "defined">;
-}>>>, "volatile">;
+export declare const Config: z<Config, Config, 'volatile'>;
 /**
  * Default rules tuned for relay gateways that multiplex many upstreams.
  * Terminal rules come first so a genuinely bad credential is never retried,
@@ -147,10 +140,26 @@ export declare function readUpstreamFacts(failure: LlmFailure): UpstreamFacts;
  * @returns true when the rule points at this failure.
  */
 export declare function ruleMatches(rule: RuleConfig, failure: LlmFailure, facts: UpstreamFacts): boolean;
+/** Read-only view of runtime retry state, exposed to test/diagnostic hooks. */
+export interface SmartRetryRuntimeState {
+    readonly ledgerSize: number;
+    readonly retryIdsSize: number;
+    readonly providerCooldownUntil: ReadonlyMap<string, number>;
+    getProviderCircuitState(provider: string): {
+        readonly state: 'closed' | 'open' | 'half-open';
+        readonly consecutiveFailures: number;
+        readonly openUntil: number;
+        readonly halfOpenProbeKey?: string;
+    } | undefined;
+}
 /** Non-serializable hooks used to make decision timing deterministic in tests. */
 export interface SmartRetryInternals {
     /** Random sample in the inclusive zero-to-one range used for jitter. */
     random?: () => number;
+    /** Current clock in milliseconds used for shared backoff and circuit-breaker windows. */
+    now?: () => number;
+    /** Optional diagnostic/test hook receiving read-only access to runtime maps and circuit states. */
+    onStateReady?: (state: SmartRetryRuntimeState) => void;
 }
 /**
  * Install response-body-aware request recovery.

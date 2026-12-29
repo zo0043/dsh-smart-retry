@@ -44,8 +44,12 @@
 
 ## 运行要求
 
-DSH `^0.3.0-rc.3`（已在 `engines.dsh` 中声明）。插件要求宿主提供
-`@deepseek-ai/cordis`、`@deepseek-ai/dsh-agent`、`@deepseek-ai/dsh-llm`
+同时兼容 DSH 0.3 与 DSH 0.4（`>=0.3.0-rc.3 <0.5.0`，已在 `engines.dsh` 中声明）：
+
+- 在 DSH 0.4 中通过 `agent/request-finish` waterfall 钩子与 `remote:commands` 服务工作；
+- 在 DSH 0.3 中通过 `agent/request-error` waterfall 钩子、`session/event`（`assistant/message`）成功恢复与 `remote.commands` 服务工作，两条路径共享同一套重试判定、退避合并与熔断器逻辑。
+
+插件要求宿主提供 `@deepseek-ai/cordis`、`@deepseek-ai/dsh-agent`、`@deepseek-ai/dsh-llm`
 和 `@deepseek-ai/dsh-settings`；这四项均已声明为 peer dependency。
 
 ## 设置页
@@ -116,3 +120,16 @@ DSH。保持 `rules` 为空会继续使用内置默认规则；只保存其他�
 `llm/retry` / `llm/retry-started` 事件对，聊天界面会显示一个重试节点，包含
 尝试次数、失败原因和等待时间，避免对话看起来停滞。这些事件只用于展示；即使
 记录失败，重试仍会照常进行。
+
+## 开发与验证
+
+GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在每次 `push` 与 `pull_request` 上自动执行类型检查、构建产物一致性校验、单元测试与发布包完整性校验。本地可直接运行：
+
+```bash
+npm run check
+npm run build && git diff --exit-code lib/
+npm test
+npm run verify:pack
+```
+
+其中 `npm run verify:pack` 会生成临时 npm tarball，校验发布文件白名单、`engines.dsh` 版本兼容矩阵与 `cordis.patch.yml` 清单，并在结束后自动清理临时目录。
