@@ -19,10 +19,10 @@
   },
   "files": [
     "lib",
-    "src",
     "cordis.patch.yml",
     "locale/*.json",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "keywords": [
     "dsh",
@@ -32,6 +32,17 @@
     "retry"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zo0043/dsh-smart-retry.git"
+  },
+  "homepage": "https://github.com/zo0043/dsh-smart-retry#readme",
+  "bugs": {
+    "url": "https://github.com/zo0043/dsh-smart-retry/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "dsh": ">=0.3.0-rc.3 <0.5.0"
   },
@@ -54,7 +65,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test test/*.test.mjs"
+    "test": "tsc -p tsconfig.json && node --test test/*.test.mjs",
+    "verify:pack": "node scripts/verify-pack.mjs"
   },
   "dsh": {
     "bundle": {

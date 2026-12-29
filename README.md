@@ -120,3 +120,16 @@ DSH。保持 `rules` 为空会继续使用内置默认规则；只保存其他�
 `llm/retry` / `llm/retry-started` 事件对，聊天界面会显示一个重试节点，包含
 尝试次数、失败原因和等待时间，避免对话看起来停滞。这些事件只用于展示；即使
 记录失败，重试仍会照常进行。
+
+## 开发与验证
+
+GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在每次 `push` 与 `pull_request` 上自动执行类型检查、构建产物一致性校验、单元测试与发布包完整性校验。本地可直接运行：
+
+```bash
+npm run check
+npm run build && git diff --exit-code lib/
+npm test
+npm run verify:pack
+```
+
+其中 `npm run verify:pack` 会生成临时 npm tarball，校验发布文件白名单、`engines.dsh` 版本兼容矩阵与 `cordis.patch.yml` 清单，并在结束后自动清理临时目录。
