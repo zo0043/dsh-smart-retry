@@ -98,6 +98,21 @@ export interface Config {
   /** Honor a provider-supplied `Retry-After` when it is below `maxDelayMs`. */
   respectRetryAfter?: boolean
   /**
+   * Coalesce retry delays across concurrent agents/sessions hitting transient
+   * failures on the same provider so Hive seats do not trigger a retry storm.
+   */
+  coalesceProviderBackoff?: boolean
+  /**
+   * Consecutive transient failures on the same provider before opening the
+   * circuit breaker and failing fast. Set to `0` (default) to disable.
+   */
+  circuitBreakerThreshold?: number
+  /**
+   * Milliseconds an open provider circuit breaker stays open before admitting
+   * a single half-open recovery probe.
+   */
+  circuitBreakerCooldownMs?: number
+  /**
    * Ordered rules; the first match wins. An unmatched failure is delegated to
    * the layers below, so the configured `retryPolicy` still applies.
    */
@@ -144,6 +159,12 @@ export const Config = z.object({
     .description('抖动比例，0.2 表示 ±20%，避免多请求同时重试'),
   respectRetryAfter: z.boolean().default(true)
     .description('尊重上游返回的 Retry-After，且不超过 maxDelayMs'),
+  coalesceProviderBackoff: z.boolean().default(true)
+    .description('跨并发会话共享同 provider 退避窗口，防止多代理同时重试引发风暴'),
+  circuitBreakerThreshold: z.number().step(1).min(0).max(1000).default(0)
+    .description('同 provider 连续瞬时失败达到该次数后打开熔断器（0 表示关闭）'),
+  circuitBreakerCooldownMs: z.number().min(1).max(3_600_000).default(30000)
+    .description('熔断器打开后的冷却时长（毫秒），冷却结束后放行单次半开探测'),
   rules: z.array(ruleSchema).default([]).description(
     '判定规则，从上到下匹配，第一条命中即生效。留空则使用内置默认规则。终态规则请放前面',
   ),
@@ -487,8 +508,8 @@ function streamRecordHasOutput(record: unknown): boolean {
 /**
  * Decide whether the attempt for this turn/step already emitted output.
  * For failed (`error` / `aborted`) attempts, the agent loop appends the partial
- * `assistant/attempt` before dispatching `agent/request-finish`, so the session
- * log is the authority here.
+ * `assistant/attempt` before dispatching `agent/request-finish` (DSH 0.4) or
+ * `agent/request-error` (DSH 0.3), so the session log is the authority here.
  *
  * @param session - the live session (structured to tolerate test doubles).
  * @param turn - turn being retried.
@@ -547,10 +568,77 @@ function cancellableDelay(delayMs: number, signal: AbortSignal): Promise<boolean
   })
 }
 
+/** Read-only view of runtime retry state, exposed to test/diagnostic hooks. */
+export interface SmartRetryRuntimeState {
+  readonly ledgerSize: number
+  readonly retryIdsSize: number
+  readonly providerCooldownUntil: ReadonlyMap<string, number>
+  getProviderCircuitState(provider: string): {
+    readonly state: 'closed' | 'open' | 'half-open'
+    readonly consecutiveFailures: number
+    readonly openUntil: number
+    readonly halfOpenProbeKey?: string
+  } | undefined
+}
+
 /** Non-serializable hooks used to make decision timing deterministic in tests. */
 export interface SmartRetryInternals {
   /** Random sample in the inclusive zero-to-one range used for jitter. */
   random?: () => number
+  /** Current clock in milliseconds used for shared backoff and circuit-breaker windows. */
+  now?: () => number
+  /** Optional diagnostic/test hook receiving read-only access to runtime maps and circuit states. */
+  onStateReady?: (state: SmartRetryRuntimeState) => void
+}
+
+interface ProviderCircuitState {
+  consecutiveFailures: number
+  openUntil: number
+  halfOpenProbeKey?: string
+}
+
+/**
+ * DSH 0.3 `agent/request-error` waterfall payload shape.
+ * DSH 0.4 replaced this hook with `agent/request-finish`; declaring the legacy
+ * shape locally keeps strict TypeScript checks intact while compiling against
+ * `@deepseek-ai/dsh-agent` 0.4 types.
+ */
+interface LegacyRequestErrorPayload {
+  agent: Agent
+  turn: number
+  step: number
+  provider: string
+  failure?: LlmFailure
+  retryPolicy?: unknown
+  signal: AbortSignal
+}
+
+/** Normalized failure input shared by both DSH 0.4 and DSH 0.3 hooks. */
+interface NormalizedFailurePayload {
+  agent: Agent
+  turn: number
+  step: number
+  provider: string
+  failure: LlmFailure
+  signal: AbortSignal
+}
+
+interface LegacyRequestErrorRegistrar {
+  on(
+    name: 'agent/request-error',
+    listener: (
+      payload: LegacyRequestErrorPayload,
+      next: () => Promise<RequestFinishAction>,
+    ) => Promise<RequestFinishAction>,
+    options?: { prepend?: boolean },
+  ): () => boolean
+}
+
+function isValidFailure(value: unknown): value is LlmFailure {
+  if (value === null || typeof value !== 'object') return false
+  const candidate = value as { code?: unknown; message?: unknown }
+  return typeof candidate.code === 'string'
+    && (candidate.message === undefined || typeof candidate.message === 'string')
 }
 
 /**
@@ -594,18 +682,52 @@ export function apply(
       maxDelayMs: c.maxDelayMs ?? 60000,
       jitterRatio: c.jitterRatio ?? 0.2,
       respectRetryAfter: c.respectRetryAfter ?? true,
+      coalesceProviderBackoff: c.coalesceProviderBackoff ?? true,
+      circuitBreakerThreshold: c.circuitBreakerThreshold ?? 0,
+      circuitBreakerCooldownMs: c.circuitBreakerCooldownMs ?? 30000,
       rules: (c.rules?.length ?? 0) > 0 ? c.rules as RuleConfig[] : DEFAULT_RULES,
     }
   }
   const random = internals.random ?? Math.random
+  const now = internals.now ?? Date.now
 
   // Retry ledger per agent and step. Keyed by the Session id, which is the
   // live identity the agent reports for itself.
   const ledger = new Map<string, number>()
   /** One stable `llm/retry` id per (session, turn, step) chain, as the format requires. */
   const retryIds = new Map<string, string>()
+  /** Shared per-provider cooldown horizon (epoch ms) to coalesce concurrent retry storms. */
+  const providerCooldownUntil = new Map<string, number>()
+  /** Per-provider circuit breaker state (active when circuitBreakerThreshold > 0). */
+  const providerCircuits = new Map<string, ProviderCircuitState>()
   const lifetime = new AbortController()
   const active = new Set<Promise<RequestFinishAction>>()
+
+  internals.onStateReady?.({
+    get ledgerSize() {
+      return ledger.size
+    },
+    get retryIdsSize() {
+      return retryIds.size
+    },
+    providerCooldownUntil,
+    getProviderCircuitState(provider: string) {
+      const circuit = providerCircuits.get(provider)
+      if (circuit === undefined) return undefined
+      const currentTime = now()
+      const state = circuit.openUntil <= 0
+        ? 'closed'
+        : currentTime < circuit.openUntil
+          ? 'open'
+          : 'half-open'
+      return {
+        state,
+        consecutiveFailures: circuit.consecutiveFailures,
+        openUntil: circuit.openUntil,
+        ...(circuit.halfOpenProbeKey === undefined ? {} : { halfOpenProbeKey: circuit.halfOpenProbeKey }),
+      }
+    },
+  })
 
   function track(operation: Promise<RequestFinishAction>): Promise<RequestFinishAction> {
     const tracked = operation.finally(() => active.delete(tracked))
@@ -615,6 +737,41 @@ export function apply(
 
   function ledgerKey(sessionId: string, turn: number, step: number): string {
     return `${sessionId}\u0000${turn}\u0000${step}`
+  }
+
+  function purgeSession(sessionId: string): void {
+    const prefix = `${sessionId}\u0000`
+    for (const key of ledger.keys()) {
+      if (key.startsWith(prefix)) ledger.delete(key)
+    }
+    for (const key of retryIds.keys()) {
+      if (key.startsWith(prefix)) retryIds.delete(key)
+    }
+    for (const circuit of providerCircuits.values()) {
+      if (circuit.halfOpenProbeKey?.startsWith(prefix)) {
+        circuit.halfOpenProbeKey = undefined
+      }
+    }
+  }
+
+  function recordProviderSuccess(provider: string): void {
+    if (provider.length === 0) return
+    providerCircuits.delete(provider)
+    providerCooldownUntil.delete(provider)
+  }
+
+  function releaseHalfOpenProbe(provider: string, key: string): void {
+    const circuit = providerCircuits.get(provider)
+    if (circuit !== undefined && circuit.halfOpenProbeKey === key) {
+      circuit.halfOpenProbeKey = undefined
+    }
+  }
+
+  function pruneExpiredCooldowns(currentTime: number): void {
+    if (providerCooldownUntil.size <= 64) return
+    for (const [provider, until] of providerCooldownUntil.entries()) {
+      if (until <= currentTime) providerCooldownUntil.delete(provider)
+    }
   }
 
   function selectRule(failure: LlmFailure, rules: readonly RuleConfig[]): RuleConfig | undefined {
@@ -632,36 +789,64 @@ export function apply(
     return undefined
   }
 
-  async function recover(
-    { agent, turn, step, config: { provider }, reason, signal }: RequestFinishPayload,
+  async function recoverFailure(
+    { agent, turn, step, provider, failure, signal }: NormalizedFailurePayload,
     next: () => Promise<RequestFinishAction>,
   ): Promise<RequestFinishAction> {
-    // Only failed attempts (`error` or `aborted`) belong to this retry plugin.
-    // Non-failure finishes (`stop`, `tool-calls`, `max-tokens`, etc.) always
-    // delegate via `next()`, even in `exclusive` mode, so downstream listeners
-    // (such as `max-tokens` compaction with `beforeResend`) keep working.
-    if (reason.kind !== 'error' && reason.kind !== 'aborted') return next()
-    const { failure } = reason
     const settings = live()
     if (!settings.enabled) return next()
     if (settings.providers.length > 0 && !settings.providers.includes(provider)) return next()
     if (signal.aborted || ctx.fiber.uid === null || lifetime.signal.aborted) return next()
     if (STRUCTURAL_CODES.has(failure.code)) return next()
 
+    const key = ledgerKey(String(agent.session.id), turn, step)
+
     // In exclusive mode this plugin owns every decision: an unmatched failure
     // ends the step instead of falling through to the native policy.
     const exclusive = settings.mode === 'exclusive'
     const rule = selectRule(failure, settings.rules)
-    if (rule === undefined) return exclusive ? end(provider) : next()
+    if (rule === undefined) {
+      releaseHalfOpenProbe(provider, key)
+      return exclusive ? end(provider) : next()
+    }
     if (rule.action === 'fail') {
+      releaseHalfOpenProbe(provider, key)
       ctx.logger.info(
         'smart-retry: rule "%s" is terminal for provider "%s" (code=%s): %s',
         rule.label ?? 'rule',
         provider,
         failure.code,
-        failure.message.slice(0, 200),
+        (failure.message ?? '').slice(0, 200),
       )
       return end(provider)
+    }
+
+    const currentTime = now()
+    if (settings.circuitBreakerThreshold > 0) {
+      const existingCircuit = providerCircuits.get(provider)
+      if (existingCircuit !== undefined && existingCircuit.openUntil > 0) {
+        if (existingCircuit.halfOpenProbeKey === key) {
+          // The single half-open recovery probe failed again; re-open immediately.
+          existingCircuit.openUntil = currentTime + settings.circuitBreakerCooldownMs
+          existingCircuit.halfOpenProbeKey = undefined
+          ctx.logger.warn(
+            'smart-retry: half-open probe failed for provider "%s"; re-opening circuit for %dms',
+            provider,
+            settings.circuitBreakerCooldownMs,
+          )
+          return end(provider)
+        }
+        if (currentTime < existingCircuit.openUntil) {
+          ctx.logger.warn(
+            'smart-retry: circuit breaker open for provider "%s" (%dms remaining); refusing retry',
+            provider,
+            existingCircuit.openUntil - currentTime,
+          )
+          return end(provider)
+        }
+      }
+    } else {
+      providerCircuits.delete(provider)
     }
 
     // Never replay a request that already produced visible output: doing so
@@ -675,7 +860,6 @@ export function apply(
       return end(provider)
     }
 
-    const key = ledgerKey(String(agent.session.id), turn, step)
     const used = ledger.get(key) ?? 0
     const limit = rule.maxRetries ?? settings.maxRetries
     if (used >= limit) {
@@ -692,6 +876,11 @@ export function apply(
     const retryAfter = failure.providerRetryAfterMs
     if (settings.respectRetryAfter && retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0
       && retryAfter > ceiling) {
+      if (settings.coalesceProviderBackoff) {
+        pruneExpiredCooldowns(currentTime)
+        const existingCooldownUntil = providerCooldownUntil.get(provider) ?? 0
+        providerCooldownUntil.set(provider, Math.max(existingCooldownUntil, currentTime + retryAfter))
+      }
       // Retrying before the server-requested delay is worse than not retrying.
       ctx.logger.warn(
         'smart-retry: Retry-After %dms exceeds maxDelayMs %dms for provider "%s"; refusing to retry early',
@@ -702,17 +891,67 @@ export function apply(
       return end(provider)
     }
 
+    let isHalfOpenProbe = false
+    if (settings.circuitBreakerThreshold > 0) {
+      let circuit = providerCircuits.get(provider)
+      if (circuit === undefined) {
+        circuit = { consecutiveFailures: 0, openUntil: 0 }
+        providerCircuits.set(provider, circuit)
+      }
+      if (circuit.openUntil > 0) {
+        // Cooldown has elapsed (`currentTime >= circuit.openUntil`) -> half-open.
+        if (circuit.halfOpenProbeKey !== undefined) {
+          ctx.logger.warn(
+            'smart-retry: circuit breaker half-open probe already in flight for provider "%s"; refusing retry',
+            provider,
+          )
+          return end(provider)
+        }
+        circuit.halfOpenProbeKey = key
+        isHalfOpenProbe = true
+      } else {
+        circuit.consecutiveFailures += 1
+        if (circuit.consecutiveFailures >= settings.circuitBreakerThreshold) {
+          circuit.openUntil = currentTime + settings.circuitBreakerCooldownMs
+          circuit.halfOpenProbeKey = undefined
+          ctx.logger.warn(
+            'smart-retry: circuit breaker tripped for provider "%s" after %d consecutive failures; open for %dms',
+            provider,
+            circuit.consecutiveFailures,
+            settings.circuitBreakerCooldownMs,
+          )
+          return end(provider)
+        }
+      }
+    }
+
     const retry = used + 1
     ledger.set(key, retry)
-    let delayMs = backoffDelay(
-      rule.initialDelayMs ?? settings.initialDelayMs,
-      ceiling,
-      settings.jitterRatio,
-      retry,
-      random,
-    )
-    if (settings.respectRetryAfter && retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0) {
-      delayMs = retryAfter
+    const baseDelayMs = (settings.respectRetryAfter && retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0)
+      ? retryAfter
+      : backoffDelay(
+        rule.initialDelayMs ?? settings.initialDelayMs,
+        ceiling,
+        settings.jitterRatio,
+        retry,
+        random,
+      )
+    let delayMs = baseDelayMs
+    if (settings.coalesceProviderBackoff) {
+      pruneExpiredCooldowns(currentTime)
+      const existingCooldownUntil = providerCooldownUntil.get(provider) ?? 0
+      const targetCooldownUntil = currentTime + baseDelayMs
+      if (existingCooldownUntil > targetCooldownUntil) {
+        const remainingMs = existingCooldownUntil - currentTime
+        // Spread concurrent retries slightly after the shared cooldown when
+        // jitter is enabled without ratcheting the shared cooldown itself.
+        const staggerMs = settings.jitterRatio > 0
+          ? Math.round(remainingMs * settings.jitterRatio * random())
+          : 0
+        delayMs = Math.min(ceiling, Math.max(1, remainingMs + staggerMs))
+      } else {
+        providerCooldownUntil.set(provider, targetCooldownUntil)
+      }
     }
 
     ctx.logger.info(
@@ -722,7 +961,7 @@ export function apply(
       delayMs,
       provider,
       rule.label ?? 'rule',
-      failure.message.slice(0, 200),
+      (failure.message ?? '').slice(0, 200),
     )
 
     // Record the retry on the session so the chat UI shows the attempt, its
@@ -753,7 +992,10 @@ export function apply(
         ctx.logger.warn('smart-retry: could not record the retry event: %s', String(error))
       }
     }
-    if (!await cancellableDelay(delayMs, AbortSignal.any([signal, lifetime.signal]))) return
+    if (!await cancellableDelay(delayMs, AbortSignal.any([signal, lifetime.signal]))) {
+      if (isHalfOpenProbe) releaseHalfOpenProbe(provider, key)
+      return
+    }
     if (settings.emitRetryEvents) {
       try {
         agent.session.append('llm/retry-started', { retryId, turn, step, retry })
@@ -764,8 +1006,52 @@ export function apply(
     return { kind: 'retry' }
   }
 
+  async function recoverFinish(
+    { agent, turn, step, config: { provider }, reason, signal }: RequestFinishPayload,
+    next: () => Promise<RequestFinishAction>,
+  ): Promise<RequestFinishAction> {
+    // Only failed attempts (`error` or `aborted`) belong to this retry plugin.
+    // Non-failure finishes (`stop`, `tool-calls`, `max-tokens`, etc.) always
+    // delegate via `next()`, even in `exclusive` mode, so downstream listeners
+    // (such as `max-tokens` compaction with `beforeResend`) keep working.
+    // A successful request also confirms the provider is healthy again, closing
+    // any open/half-open circuit breaker and clearing stale shared cooldowns.
+    if (reason.kind !== 'error' && reason.kind !== 'aborted') {
+      recordProviderSuccess(provider)
+      return next()
+    }
+    return recoverFailure({ agent, turn, step, provider, failure: reason.failure, signal }, next)
+  }
+
+  async function recoverLegacyError(
+    payload: LegacyRequestErrorPayload,
+    next: () => Promise<RequestFinishAction>,
+  ): Promise<RequestFinishAction> {
+    if (!isValidFailure(payload?.failure)) return next()
+    return recoverFailure({
+      agent: payload.agent,
+      turn: payload.turn,
+      step: payload.step,
+      provider: payload.provider,
+      failure: payload.failure,
+      signal: payload.signal,
+    }, next)
+  }
+
   // Run before the native retry wrapper, including its always-mode fallback.
-  const disposeListener = ctx.on('agent/request-finish', (payload, next) => track(recover(payload, next)), { prepend: true })
+  // Register both DSH 0.4 (`agent/request-finish`) and DSH 0.3 (`agent/request-error`)
+  // waterfall hooks; each runtime dispatches only its own event and shares the
+  // exact same `recoverFailure` recovery path.
+  const disposeFinishListener = ctx.on(
+    'agent/request-finish',
+    (payload, next) => track(recoverFinish(payload, next)),
+    { prepend: true },
+  )
+  const disposeLegacyErrorListener = (ctx as unknown as LegacyRequestErrorRegistrar).on(
+    'agent/request-error',
+    (payload, next) => track(recoverLegacyError(payload, next)),
+    { prepend: true },
+  )
 
   // Visible evidence that the plugin mounted and how many rules it will apply.
   const startupRules = live().rules
@@ -776,22 +1062,47 @@ export function apply(
   )
 
   // Drop the ledger for a step once it starts or its turn closes, so counters
-  // never leak between steps and the map cannot grow without bound.
+  // never leak between steps and the map cannot grow without bound. Also
+  // observe `assistant/message` for DSH 0.3 success recovery parity: DSH 0.3
+  // does not fire `agent/request-error` on successful responses, so committed
+  // assistant messages close circuit breakers and clear shared cooldowns.
   const disposeSessionEvents = ctx.on('session/event', (_session, event) => {
+    if (event.type === 'assistant/message') {
+      const candidate = event.data?.message?.source?.provider
+        ?? (event as { message?: { source?: { provider?: unknown } } }).message?.source?.provider
+      if (typeof candidate === 'string' && candidate.length > 0) {
+        recordProviderSuccess(candidate)
+      }
+      return
+    }
     if (event.type !== 'step/start' && event.type !== 'turn/end') return
     if (event.type === 'turn/end') {
-      const prefix = `${String(_session.id)}\u0000`
-      for (const key of ledger.keys()) {
-        if (key.startsWith(prefix)) ledger.delete(key)
-      }
-      for (const key of retryIds.keys()) {
-        if (key.startsWith(prefix)) retryIds.delete(key)
-      }
+      purgeSession(String(_session.id))
       return
     }
     const key = ledgerKey(String(_session.id), event.data.turn, event.data.step)
     ledger.delete(key)
     retryIds.delete(key)
+    for (const circuit of providerCircuits.values()) {
+      if (circuit.halfOpenProbeKey === key) circuit.halfOpenProbeKey = undefined
+    }
+  })
+
+  // Purge session entries when an agent or session is disposed (e.g. aborted
+  // mid-turn or ephemeral Hive seats exiting without a `turn/end` event),
+  // preventing unbounded map growth in long-running Always-On daemons.
+  const disposeAgentDisposed = ctx.on('agent/disposed', (payload) => {
+    const sessionId = payload?.agent?.session?.id
+    if (sessionId !== undefined && sessionId !== null) {
+      purgeSession(String(sessionId))
+    }
+  })
+
+  const disposeSessionDisposed = ctx.on('session/disposed', (session) => {
+    const sessionId = session?.id
+    if (sessionId !== undefined && sessionId !== null) {
+      purgeSession(String(sessionId))
+    }
   })
 
   // The page is shipped by this plugin, so suppress the schema-generated one for
@@ -808,11 +1119,16 @@ export function apply(
   })
 
   ctx.effect(() => async () => {
-    disposeListener()
+    disposeFinishListener()
+    disposeLegacyErrorListener()
     disposeSessionEvents()
+    disposeAgentDisposed()
+    disposeSessionDisposed()
     lifetime.abort(new Error('smart-retry disposed'))
     ledger.clear()
     retryIds.clear()
+    providerCooldownUntil.clear()
+    providerCircuits.clear()
     await Promise.allSettled([...active])
   }, 'smart-retry: abort and drain active recovery')
 }

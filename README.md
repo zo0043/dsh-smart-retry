@@ -44,9 +44,12 @@
 
 ## 运行要求
 
-DSH 0.4（`>=0.4.0-alpha.1 <0.5.0`，已在 `engines.dsh` 中声明），基于 DSH 0.4 的
-`agent/request-finish` waterfall 钩子工作。插件要求宿主提供
-`@deepseek-ai/cordis`、`@deepseek-ai/dsh-agent`、`@deepseek-ai/dsh-llm`
+同时兼容 DSH 0.3 与 DSH 0.4（`>=0.3.0-rc.3 <0.5.0`，已在 `engines.dsh` 中声明）：
+
+- 在 DSH 0.4 中通过 `agent/request-finish` waterfall 钩子与 `remote:commands` 服务工作；
+- 在 DSH 0.3 中通过 `agent/request-error` waterfall 钩子、`session/event`（`assistant/message`）成功恢复与 `remote.commands` 服务工作，两条路径共享同一套重试判定、退避合并与熔断器逻辑。
+
+插件要求宿主提供 `@deepseek-ai/cordis`、`@deepseek-ai/dsh-agent`、`@deepseek-ai/dsh-llm`
 和 `@deepseek-ai/dsh-settings`；这四项均已声明为 peer dependency。
 
 ## 设置页
