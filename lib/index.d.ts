@@ -94,35 +94,7 @@ export interface Config {
      */
     rules?: RuleConfig[];
 }
-export declare const Config: z<NoInfer<Schemastery.ObjectS<NoInfer<{
-    enabled: z<boolean, boolean, "defined">;
-    mode: z<"supplement" | "exclusive", "supplement" | "exclusive", "defined">;
-    providers: z<string[], string[], "defined">;
-    emitRetryEvents: z<boolean, boolean, "defined">;
-    maxRetries: z<number, number, "defined">;
-    initialDelayMs: z<number, number, "defined">;
-    maxDelayMs: z<number, number, "defined">;
-    jitterRatio: z<number, number, "defined">;
-    respectRetryAfter: z<boolean, boolean, "defined">;
-    coalesceProviderBackoff: z<boolean, boolean, "defined">;
-    circuitBreakerThreshold: z<number, number, "defined">;
-    circuitBreakerCooldownMs: z<number, number, "defined">;
-    rules: z<RuleConfig[], RuleConfig[], "defined">;
-}>>>, NoInfer<Schemastery.ObjectT<NoInfer<{
-    enabled: z<boolean, boolean, "defined">;
-    mode: z<"supplement" | "exclusive", "supplement" | "exclusive", "defined">;
-    providers: z<string[], string[], "defined">;
-    emitRetryEvents: z<boolean, boolean, "defined">;
-    maxRetries: z<number, number, "defined">;
-    initialDelayMs: z<number, number, "defined">;
-    maxDelayMs: z<number, number, "defined">;
-    jitterRatio: z<number, number, "defined">;
-    respectRetryAfter: z<boolean, boolean, "defined">;
-    coalesceProviderBackoff: z<boolean, boolean, "defined">;
-    circuitBreakerThreshold: z<number, number, "defined">;
-    circuitBreakerCooldownMs: z<number, number, "defined">;
-    rules: z<RuleConfig[], RuleConfig[], "defined">;
-}>>>, "volatile">;
+export declare const Config: z<Config, Config, 'volatile'>;
 /**
  * Default rules tuned for relay gateways that multiplex many upstreams.
  * Terminal rules come first so a genuinely bad credential is never retried,

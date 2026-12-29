@@ -138,7 +138,7 @@ const ruleSchema: z<RuleConfig> = z.object({
   maxDelayMs: z.number().min(1).max(3_600_000).description('覆盖全局 maxDelayMs'),
 })
 
-export const Config = z.object({
+export const Config: z<Config, Config, 'volatile'> = z.object({
   enabled: z.boolean().default(true).description('插件总开关'),
   mode: z.union([z.const('supplement'), z.const('exclusive')]).default('supplement')
     .description(
